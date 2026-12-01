@@ -501,7 +501,7 @@ test("authoritative end values replace accumulated deltas in the durable ended e
   })
 })
 
-test("tool input deltas are accumulated without being published", async () => {
+test("tool input is published while it is written, in batches, ahead of its durable end", async () => {
   const { published, publisher } = capture()
   await Effect.runPromise(
     Effect.forEach(
@@ -516,7 +516,13 @@ test("tool input deltas are accumulated without being published", async () => {
     ),
   )
 
-  expect(published.some((event) => event.type === "session.tool.input.delta")).toBe(false)
+  const types = published.map((event) => event.type)
+  const deltas = published.filter((event) => event.type === "session.tool.input.delta")
+  // Every fragment reaches a live client, for the call it belongs to, and together they are the input.
+  expect(deltas.length).toBeGreaterThan(0)
+  expect(deltas.map((event) => event.data)).toMatchObject(deltas.map(() => ({ id: "call" })))
+  expect(deltas.map((event) => (event.data as { delta: string }).delta).join("")).toBe('{"path":"file.txt"}')
+  expect(types.lastIndexOf("session.tool.input.delta")).toBeLessThan(types.indexOf("session.tool.input.ended.1"))
   expect(published.find((event) => event.type === "session.tool.input.ended.1")?.data).toMatchObject({
     text: '{"path":"file.txt"}',
   })

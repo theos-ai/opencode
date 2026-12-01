@@ -249,17 +249,28 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       }),
     true,
   )
-  const toolInput = fragments("tool input", (id, value) =>
-    Effect.gen(function* () {
-      const tool = tools.get(id)
-      if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
-      yield* bus.publish(SessionEvent.Tool.Input.Ended, {
+  const toolInput = fragments(
+    "tool input",
+    (id, value) =>
+      Effect.gen(function* () {
+        const tool = tools.get(id)
+        if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
+        yield* bus.publish(SessionEvent.Tool.Input.Ended, {
+          sessionID: input.sessionID,
+          assistantMessageID,
+          id,
+          text: value,
+        })
+      }),
+    // A tool's input is published while the model writes it, batched like text: a client that
+    // shows what is being written (a document a tool is about to save) reads it from here.
+    (id, value) =>
+      bus.publish(SessionEvent.Tool.Input.Delta, {
         sessionID: input.sessionID,
         assistantMessageID,
         id,
-        text: value,
-      })
-    }),
+        delta: value,
+      }),
   )
 
   // Deltas are batched, but block starts are not. Publishing held deltas first keeps each
