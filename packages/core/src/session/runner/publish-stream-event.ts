@@ -280,19 +280,32 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     )
   const text = contentFragments("text", SessionEvent.Text, (value) => LiveText.append(assistantMessageID, value))
   const reasoning = contentFragments("reasoning", SessionEvent.Reasoning)
-  const toolInput = fragments("tool input", (id, value) =>
-    Effect.gen(function* () {
-      const tool = tools.get(id)
-      if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
-      // Keep a bounded excerpt for recovery errors; the full argument text is persisted below.
-      tool.input = inputExcerpt(value)
-      yield* bus.publish(SessionEvent.Tool.Input.Ended, {
-        sessionID: input.sessionID,
-        assistantMessageID,
-        id,
-        text: value,
-      })
-    }),
+  const toolInput = fragments(
+    "tool input",
+    (id, value) =>
+      Effect.gen(function* () {
+        const tool = tools.get(id)
+        if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
+        // Keep a bounded excerpt for recovery errors; the full argument text is persisted below.
+        tool.input = inputExcerpt(value)
+        yield* bus.publish(SessionEvent.Tool.Input.Ended, {
+          sessionID: input.sessionID,
+          assistantMessageID,
+          id,
+          text: value,
+        })
+      }),
+    // Theos: a tool's input is published while the model writes it, batched like text: a client
+    // that shows what is being written (a document a tool is about to save) reads it from here.
+    (id, value) =>
+      bus
+        .publish(SessionEvent.Tool.Input.Delta, {
+          sessionID: input.sessionID,
+          assistantMessageID,
+          id,
+          delta: value,
+        })
+        .pipe(Effect.asVoid),
   )
 
   // Deltas are batched, but block starts are not. Publishing held deltas first keeps each
