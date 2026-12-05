@@ -85,13 +85,15 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     Global.Path.tmp,
   )
   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.
+  const handler = (transform ? transform(app) : app).pipe(RequestSite.middleware(options))
   yield* bound.http
     .serve(
-      (transform ? transform(app) : app).pipe(
-        RequestSite.middleware(options),
-        HttpMiddleware.compression(),
-        HttpMiddleware.cors({ allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options), maxAge: 86_400 }),
-      ),
+      silentWithoutPassword()
+        ? passwordOrNothing(password, handler).pipe(HttpMiddleware.compression())
+        : handler.pipe(
+            HttpMiddleware.compression(),
+            HttpMiddleware.cors({ allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options), maxAge: 86_400 }),
+          ),
       errorResponseLogger,
     )
     .pipe(
@@ -205,6 +207,24 @@ function addressInUse(error: unknown) {
   if (typeof error !== "object" || error === null || !("cause" in error)) return false
   const cause = error.cause
   return typeof cause === "object" && cause !== null && "code" in cause && cause.code === "EADDRINUSE"
+}
+
+// A server that shares its loopback with processes it does not trust (OPENCODE_SERVER_SILENT=1) says
+// nothing to a request that does not carry the password: a bare 404 on every path and method, before
+// the web shell, the CORS preflight answers, the cross-site refusal, pairing links and PTY tickets,
+// none of which such a deployment uses. Without this a neighbour could tell what listens on the port
+// from the 401 body and realm, the origins CORS allows, or the pairing errors.
+function silentWithoutPassword() {
+  return process.env.OPENCODE_SERVER_SILENT === "1"
+}
+
+function passwordOrNothing(password: string, app: App): App {
+  const auth = ServerAuth.Config.of({ password: Option.some(password), username: "opencode" })
+  return Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    if (!(yield* authorizedRequest(request, auth))) return HttpServerResponse.empty({ status: 404 })
+    return yield* app
+  })
 }
 
 function dispatch(
