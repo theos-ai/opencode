@@ -14,7 +14,12 @@ const Endpoint = Schema.String.check(
     if (!URL.canParse(value)) return "a loopback WebSocket endpoint with an explicit port"
     const endpoint = new URL(value)
     const port = Number(endpoint.port)
-    return endpoint.protocol === "ws:" && endpoint.hostname === "127.0.0.1" && Number.isInteger(port) && port >= 1
+    // An explicit 0 asks the endpoint for a port of its own; a URL with no port has none to ask about.
+    return endpoint.protocol === "ws:" &&
+      endpoint.hostname === "127.0.0.1" &&
+      endpoint.port !== "" &&
+      Number.isInteger(port) &&
+      port >= 0
       ? undefined
       : "a loopback WebSocket endpoint with an explicit port"
   }),
@@ -70,11 +75,11 @@ export const resolve = Effect.fn("DriveManifest.resolve")(function* () {
   const name = yield* Config.schema(InstanceName, "OPENCODE_DRIVE").pipe(Effect.mapError(configError))
   if (name === "1") return defaults
 
-  const state = yield* Config.string("XDG_STATE_HOME").pipe(
+  const state = yield* Config.String("XDG_STATE_HOME").pipe(
     Config.withDefault(join(homedir(), ".local", "state")),
     Effect.mapError(configError),
   )
-  const directory = yield* Config.string("DRIVE_REGISTRY_DIR").pipe(
+  const directory = yield* Config.String("DRIVE_REGISTRY_DIR").pipe(
     Config.withDefault(join(state, "opencode-drive", "instances")),
     Effect.mapError(configError),
   )

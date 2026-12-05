@@ -6,7 +6,6 @@ type BaseReference = {
   readonly host: string
   readonly path: string
   readonly segments: string[]
-  readonly owner?: string
   readonly repo: string
   readonly remote: string
   readonly label: string
@@ -145,8 +144,9 @@ function parts(input: string) {
     .filter(Boolean)
 }
 
+// cachePath makes each `:`-separated host part a directory.
 function safeHost(input: string) {
-  return Boolean(input) && !input.startsWith("-") && !/[\s/\\]/.test(input)
+  return Boolean(input) && !input.startsWith("-") && input.split(":").every(safeSegment)
 }
 
 function safeSegment(input: string) {
@@ -176,7 +176,6 @@ function buildRemote(input: { host: string; segments: string[]; remote?: string;
     host,
     path: repositoryPath,
     segments,
-    owner: segments.length === 2 ? segments[0] : undefined,
     repo: segments[segments.length - 1],
     remote:
       input.remote ?? (host === "github.com" ? githubRemote(repositoryPath) : `https://${host}/${repositoryPath}.git`),
@@ -193,7 +192,6 @@ function buildFile(input: { url: URL; remote: string }) {
     host: "file",
     path: filePath,
     segments: segments.map((segment) => segment.replace(/:$/, "")),
-    owner: undefined,
     repo: trimGitSuffix(segments[segments.length - 1]),
     remote: input.remote,
     label: filePath,

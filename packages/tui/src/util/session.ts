@@ -1,4 +1,5 @@
-import type { ModelInfo, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
+import type { JobInfo, ModelInfo, SessionMessageInfo } from "@opencode/client"
+import { lastAssistantWithUsage } from "@opencode/client/solid"
 import { Locale } from "./locale"
 
 type SessionNode = {
@@ -42,19 +43,6 @@ export function sessionFamily<T extends SessionNode>(sessions: readonly T[], ses
   return walk(root(current).id, [])
 }
 
-export function lastAssistantWithUsage(messages: ReadonlyArray<SessionMessageInfo>, boundary?: string) {
-  const boundaryIndex = boundary ? messages.findIndex((message) => message.id === boundary) : -1
-  if (boundary && boundaryIndex === -1) return undefined
-  const end = boundaryIndex === -1 ? messages.length : boundaryIndex
-  const compactionIndex = messages.findLastIndex(
-    (message, index) => message.type === "compaction" && message.status === "completed" && index < end,
-  )
-  return messages.findLast(
-    (message, index): message is SessionMessageAssistant & { tokens: NonNullable<SessionMessageAssistant["tokens"]> } =>
-      message.type === "assistant" && message.tokens !== undefined && index > compactionIndex && index < end,
-  )
-}
-
 export function contextUsage(
   messages: ReadonlyArray<SessionMessageInfo>,
   models: ReadonlyArray<ModelInfo> | undefined,
@@ -75,4 +63,41 @@ export function contextUsage(
 export function formatContextUsage(tokens: number, percent?: number) {
   const value = Locale.number(tokens)
   return percent === undefined ? value : `${value} (${percent}%)`
+}
+
+// Running jobs in a session's tree. A subagent job belongs to the child it runs.
+export function ownedJobs(jobs: readonly JobInfo[], sessionID: string, parentID: (id: string) => string | undefined) {
+  return jobs.filter((job) => {
+    const seen = new Set<string>()
+    let current: string | undefined = job.kind === "subagent" ? job.childSessionID : job.sessionID
+    while (current && !seen.has(current)) {
+      if (current === sessionID) return true
+      seen.add(current)
+      // A subagent job runs in the direct child of the session that started it.
+      current =
+        parentID(current) ?? (job.kind === "subagent" && current === job.childSessionID ? job.sessionID : undefined)
+    }
+    return false
+  })
+}
+
+// A script moved to the background ends its execute call with the job's id; its first line of code names it.
+export function scriptLabel(messages: readonly SessionMessageInfo[], job: JobInfo) {
+  const code = messages
+    .flatMap((message) => (message.type === "assistant" ? message.content : []))
+    .flatMap((part) =>
+      part.type === "tool" &&
+      part.name === "execute" &&
+      part.state.status === "completed" &&
+      part.state.metadata?.jobID === job.id &&
+      typeof part.state.input.code === "string"
+        ? [part.state.input.code]
+        : [],
+    )
+    .at(-1)
+  const line = code
+    ?.split("\n")
+    .map((item) => item.trim())
+    .find((item) => item.length > 0)
+  return line ?? job.title ?? "Script"
 }

@@ -44,6 +44,7 @@ describe("Model.Compatibility", () => {
         maxTokensField: "max_completion_tokens",
         requireFinishReason: false,
         requireAssistantAfterTool: true,
+        requireSignature: false,
       }),
     ).toEqual({
       reasoningField: "vendor_reasoning",
@@ -51,7 +52,28 @@ describe("Model.Compatibility", () => {
       maxTokensField: "max_completion_tokens",
       requireFinishReason: false,
       requireAssistantAfterTool: true,
+      requireSignature: false,
     })
+  })
+
+  test("keeps capability overrides that gate protocol features", () => {
+    const decode = Schema.decodeUnknownSync(Model.Compatibility)
+
+    for (const supportsEffortUpdates of [false, true]) {
+      expect(decode({ supportsEffortUpdates, supportsThinkingBlockBinding: true })).toEqual({
+        supportsEffortUpdates,
+        supportsThinkingBlockBinding: true,
+      })
+    }
+  })
+
+  test("omits undefined protocol capability overrides when encoded", () => {
+    expect(
+      Schema.encodeSync(Model.Compatibility)({
+        supportsEffortUpdates: undefined,
+        supportsThinkingBlockBinding: undefined,
+      }),
+    ).toEqual({})
   })
 })
 

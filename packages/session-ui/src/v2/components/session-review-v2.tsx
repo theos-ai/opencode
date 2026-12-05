@@ -7,15 +7,28 @@ import { IconButton } from "@opencode/ui/icon-button"
 import { Tooltip } from "@opencode/ui/tooltip"
 import type { SessionReviewDiffStyle } from "../../components/session-review"
 import { ResizeHandle } from "@opencode/ui/resize-handle"
-import { ScrollView } from "@opencode/ui/scroll-view"
 import { useLocale } from "@kobalte/core/i18n"
 import { makeEventListener } from "@solid-primitives/event-listener"
-import { Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
+import { prefersReducedMotion } from "@opencode/ui/motion"
+import { Show, createEffect, createMemo, createSignal, on, onCleanup, untrack, type JSX } from "solid-js"
 import { getWorkerPool } from "../../pierre/worker"
-import { SessionFilePanelV2, SessionFilePanelV2Empty } from "./session-file-panel-v2"
+import {
+  SIDEBAR_EXIT_TIMEOUT_MS,
+  createSidebarPresenceState,
+  selectSidebarMounted,
+  transitionSidebarPresence,
+  type SidebarPresenceEvent,
+} from "./sidebar-presence-machine"
+import {
+  SessionFilePanelV2,
+  SessionFilePanelV2Empty,
+  type SessionFilePanelV2SidebarSide,
+} from "./session-file-panel-v2"
 
 export const SESSION_REVIEW_V2_SIDEBAR_WIDTH_DEFAULT = 240
+
 export const SESSION_REVIEW_V2_SIDEBAR_WIDTH_MIN = 200
+
 export const SESSION_REVIEW_V2_SIDEBAR_WIDTH_MAX = 480
 
 export type SessionReviewExpandMode = "expand" | "collapse"
@@ -26,10 +39,15 @@ export type SessionReviewV2Props = {
   empty?: JSX.Element
   sidebarOpen?: boolean
   sidebar?: JSX.Element
+  sidebarToggle?: JSX.Element
+  /** Defaults to `start`. */
+  sidebarSide?: SessionFilePanelV2SidebarSide
+  onSidebarSideChange?: (side: SessionFilePanelV2SidebarSide) => void
   activeFile?: string
   files: string[]
   onSelectFile: (file: string) => void
   diffStyle: SessionReviewDiffStyle
+  toolbarAction?: JSX.Element
   onDiffStyleChange?: (style: SessionReviewDiffStyle) => void
   expandMode: SessionReviewExpandMode
   onExpandModeChange: (mode: SessionReviewExpandMode) => void
@@ -40,8 +58,12 @@ export type SessionReviewV2Props = {
 export type SessionReviewV2SidebarProps = {
   open: boolean
   transition: boolean
+  /** The edge of the panel the sidebar sits on, which its resize handle faces away from. Defaults to `start`. */
+  side?: SessionFilePanelV2SidebarSide
   title?: JSX.Element
   stats?: JSX.Element
+  /** Controls at the header's end, after the stats. */
+  actions?: JSX.Element
   filter: string
   onFilterChange: (value: string) => void
   onFilterKeyDown?: JSX.EventHandlerUnion<HTMLInputElement, KeyboardEvent>
@@ -64,26 +86,53 @@ export function SessionReviewV2Sidebar(props: SessionReviewV2SidebarProps) {
   const width = () => props.width ?? SESSION_REVIEW_V2_SIDEBAR_WIDTH_DEFAULT
   const minWidth = () => props.minWidth ?? SESSION_REVIEW_V2_SIDEBAR_WIDTH_MIN
   const maxWidth = () => props.maxWidth ?? SESSION_REVIEW_V2_SIDEBAR_WIDTH_MAX
+  const [presence, setPresence] = createSignal(createSidebarPresenceState(untrack(() => props.open)))
+  let exitTimer: ReturnType<typeof setTimeout> | undefined
 
-  createEffect(() => {
-    if (!resizing()) return
-    const stop = () => setResizing(false)
-    makeEventListener(document, "pointerup", stop)
-    makeEventListener(document, "pointercancel", stop)
-  })
+  const dispatch = (event: SidebarPresenceEvent) => {
+    const next = transitionSidebarPresence(untrack(presence), event)
+
+    setPresence(next.state)
+    next.effects.forEach((effect) => {
+      clearTimeout(exitTimer)
+      exitTimer = setTimeout(
+        () => dispatch({ type: "exit.timed-out", attempt: effect.attempt }),
+        SIDEBAR_EXIT_TIMEOUT_MS,
+      )
+    })
+  }
+
+  createEffect(
+    on(
+      () => props.open,
+      (open) =>
+        dispatch({ type: "open.changed", open, animate: untrack(() => props.transition) && !prefersReducedMotion() }),
+      { defer: true },
+    ),
+  )
+  onCleanup(() => clearTimeout(exitTimer))
+
+  const closing = () => presence().status === "closing"
 
   return (
     <div data-component="session-review-v2-sidebar-root">
-      <Show when={props.open}>
+      <Show when={selectSidebarMounted(presence())}>
         <aside
           data-slot="session-review-v2-sidebar"
+          data-presence={presence().status}
           data-transition={props.transition ? "" : undefined}
           data-resizing={resizing() ? "" : undefined}
-          style={{ width: `${width()}px` }}
+          aria-hidden={closing() || undefined}
+          inert={closing() || undefined}
+          style={{ "--session-review-v2-sidebar-width": `${width()}px` }}
+          onTransitionEnd={(event) => {
+            if (event.target === event.currentTarget && event.propertyName === "width") dispatch({ type: "exit.ended" })
+          }}
         >
           <div data-slot="session-review-v2-sidebar-header">
             <div data-slot="session-review-v2-sidebar-title">{props.title}</div>
             {props.stats}
+            {props.actions}
           </div>
           <div data-slot="session-review-v2-sidebar-filter">
             <TextInput
@@ -121,25 +170,27 @@ export function SessionReviewV2Sidebar(props: SessionReviewV2SidebarProps) {
               }
             />
           </div>
-          <ScrollView
-            data-slot="session-review-v2-sidebar-tree"
-            class="group/file-tree-v2"
-            orientation="both"
-            thumbVisibility="scroll"
-            viewportRef={props.viewportRef}
-          >
-            {props.children}
-          </ScrollView>
+          <div data-slot="session-review-v2-sidebar-tree" class="group/file-tree-v2">
+            <div
+              data-slot="session-review-v2-sidebar-viewport"
+              data-scrollable
+              ref={(element) => props.viewportRef?.(element)}
+            >
+              {props.children}
+            </div>
+          </div>
         </aside>
       </Show>
       <Show when={props.open && props.onWidthChange}>
-        <div data-slot="session-review-v2-sidebar-resize" onPointerDown={() => setResizing(true)}>
+        <div data-slot="session-review-v2-sidebar-resize">
           <ResizeHandle
             direction="horizontal"
+            edge={props.side === "end" ? "start" : "end"}
             size={width()}
             min={minWidth()}
             max={maxWidth()}
             onResize={(next) => props.onWidthChange?.(next)}
+            onDraggingChange={setResizing}
             onDblClick={() => props.onWidthChange?.(SESSION_REVIEW_V2_SIDEBAR_WIDTH_DEFAULT)}
           />
         </div>
@@ -151,6 +202,8 @@ export function SessionReviewV2Sidebar(props: SessionReviewV2SidebarProps) {
 export function SessionReviewV2(props: SessionReviewV2Props) {
   const i18n = useI18n()
   const locale = useLocale()
+  let previousButton: HTMLButtonElement | undefined
+  let nextButton: HTMLButtonElement | undefined
 
   createEffect(() => {
     getWorkerPool()
@@ -158,21 +211,26 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
 
   const fileIndex = () => {
     const files = props.files
+
     if (files.length === 0) return -1
 
     const active = props.activeFile
     const i = active ? files.indexOf(active) : -1
+
     if (i >= 0) return i
+
     return 0
   }
 
   const prev = () => {
     if (!canCycle()) return
+
     return props.files[(fileIndex() - 1 + props.files.length) % props.files.length]
   }
 
   const next = () => {
     if (!canCycle()) return
+
     return props.files[(fileIndex() + 1) % props.files.length]
   }
 
@@ -193,14 +251,24 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
   // pane is mounted, but never while typing in an input or comment editor.
   makeEventListener(document, "keydown", (event) => {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+
     if (event.key !== previousKey() && event.key !== nextKey()) return
     const target = event.target
+
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select"))) return
+
     if (!props.hasDiffs || !canCycle()) return
-    const file = event.key === previousKey() ? prev() : next()
+    const previous = event.key === previousKey()
+    const file = previous ? prev() : next()
+
     if (!file) return
+    const active = document.activeElement
+
     event.preventDefault()
     cycle(file)
+
+    if (active !== previousButton && active !== nextButton) return
+    ;(previous ? previousButton : nextButton)?.focus({ preventScroll: true })
   })
 
   const toolbarStart = () => (
@@ -230,6 +298,7 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
           }
         >
           <IconButton
+            ref={previousButton}
             icon={<Icon name="arrow-left" />}
             variant="ghost"
             size="small"
@@ -250,6 +319,7 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
           }
         >
           <IconButton
+            ref={nextButton}
             icon={<Icon name="arrow-right" />}
             variant="ghost"
             size="small"
@@ -265,6 +335,7 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
 
   const toolbarEnd = () => (
     <>
+      {props.toolbarAction}
       <SegmentedControl
         value={props.expandMode}
         onChange={(value) => {
@@ -313,7 +384,11 @@ export function SessionReviewV2(props: SessionReviewV2Props) {
   return (
     <SessionFilePanelV2
       sidebar={props.sidebar}
-      toolbar={props.hasDiffs}
+      sidebarToggle={props.sidebarToggle}
+      sidebarCollapsed={props.sidebarOpen === false}
+      sidebarSide={props.sidebarSide}
+      onSidebarSideChange={props.onSidebarSideChange}
+      toolbar={props.hasDiffs || props.sidebarOpen === false}
       toolbarStart={toolbarStart()}
       toolbarEnd={toolbarEnd()}
     >

@@ -5,8 +5,18 @@ import type {
   SessionMessageAssistantTool,
   SessionMessageInfo,
 } from "@opencode/client/promise"
+import { Predicate } from "effect"
 import { createStore } from "solid-js/store"
-import { createTimelineProjection, reuseTimelineRows, Timeline, TimelineRow, type PartGroup } from "./projection"
+import { subagentReport } from "../lab/current-session-fixtures"
+import { timelinePresets } from "./detail"
+import {
+  createTimelineProjection,
+  reasoningHeading,
+  reuseTimelineRows,
+  Timeline,
+  TimelineRow,
+  type PartGroup,
+} from "./projection"
 
 const context = (key: string, partIDs: string[], identity: { userMessageID?: string; messageID?: string } = {}) =>
   new TimelineRow.AssistantPart({
@@ -42,6 +52,18 @@ const part = (key: string, partID: string) =>
   })
 
 const user = (userMessageID = "user-1") => new TimelineRow.UserMessage({ userMessageID })
+
+const diff = (files: string[]) =>
+  new TimelineRow.TurnDiff({ userMessageID: "user-1", messageID: "idle-1", from: "user-1", files })
+
+const spaced = (spacing?: "tool" | "content") =>
+  new TimelineRow.AssistantPart({
+    userMessageID: "user-1",
+    group: { key: "part:a", type: "part", ref: { messageID: "assistant-1", partID: "a" } },
+    previousAssistantPart: true,
+    spacing,
+  })
+
 const keys = (rows: TimelineRow.TimelineRow[]) => rows.map(TimelineRow.key)
 
 describe("Timeline.resolveContent", () => {
@@ -53,6 +75,7 @@ describe("Timeline.resolveContent", () => {
     content,
     time: { created: 0 },
   })
+
   const tool = (id: string): SessionMessageAssistantTool => ({
     id,
     type: "tool",
@@ -71,6 +94,7 @@ describe("Timeline.resolveContent", () => {
         { type: "reasoning", text: "thought", time: { created: 0 } },
       ]),
     })
+
     expect(Timeline.resolveContent(store.message, "assistant:text:0")).toBe(store.message.content[0])
     expect(Timeline.resolveContent(store.message, "assistant:reasoning:0")).toBe(store.message.content[1])
     expect(Timeline.resolveContent(store.message, "read")).toBe(store.message.content[2])
@@ -189,6 +213,29 @@ describe("reuseTimelineRows", () => {
       reused: [[0, 0]],
     },
     {
+      name: "reuses a row whose list field is equal",
+      previous: [diff(["a.ts", "b.ts"])],
+      rows: [diff(["a.ts", "b.ts"])],
+      expected: ["turn-diff:idle-1"],
+      reused: [[0, 0]],
+    },
+    {
+      name: "replaces a row whose list field changed",
+      previous: [diff(["a.ts"])],
+      rows: [diff(["a.ts", "b.ts"])],
+      expected: ["turn-diff:idle-1"],
+      reused: [],
+      replaced: [[0, 0]],
+    },
+    {
+      name: "replaces a row whose optional field changed",
+      previous: [spaced("tool")],
+      rows: [spaced("content")],
+      expected: ["assistant-part:part:part:a"],
+      reused: [],
+      replaced: [[0, 0]],
+    },
+    {
       name: "does not create accidental key collisions",
       previous: [context("context:a", ["a", "b", "c"])],
       rows: [context("context:b", ["b"]), context("context:a", ["a"]), context("context:c", ["c"])],
@@ -199,19 +246,95 @@ describe("reuseTimelineRows", () => {
       ],
       reused: [],
     },
-  ])("$name", ({ previous, rows, expected, reused }) => {
+  ])("$name", ({ previous, rows, expected, reused, replaced }) => {
     const result = reuseTimelineRows([...previous], [...rows])
 
     expect(keys(result)).toEqual([...expected])
     expect(new Set(keys(result)).size).toBe(result.length)
     reused.forEach(([resultIndex, previousIndex]) => expect(result[resultIndex]).toBe(previous[previousIndex]))
+    replaced?.forEach(([resultIndex, previousIndex]) => expect(result[resultIndex]).not.toBe(previous[previousIndex]))
   })
 })
 
 describe("createTimelineProjection", () => {
+  // Rows under a report stand one step below it: the turn's first group, a group a grouped notice starts, and the
+  // first group of a page that starts at a report.
+  test("every activity row under a report is spaced from it", () => {
+    const compact = timelinePresets.find((preset) => preset.id === "compact")!.value
+
+    const spacingUnderReports = (messages: SessionMessageInfo[]) => {
+      const rows = createTimelineProjection({
+        sessionMessages: messages,
+        status: { type: "idle" },
+        reasoningMode: "full",
+        timelineDetail: compact,
+      }).rows
+
+      return rows.flatMap((row, index) =>
+        Predicate.isTagged(rows[index - 1], "Notice") && Predicate.isTagged(row, "AssistantPart") ? [row.spacing] : [],
+      )
+    }
+
+    const prompt = { id: "user", type: "user", text: "Go", time: { created: 0 } } satisfies SessionMessageInfo
+
+    const report = (id: string, created: number) =>
+      subagentReport(id, created, {
+        childID: `child-${id}`,
+        agent: "general",
+        state: "completed",
+        description: "Trace the bug",
+        body: "Found it.",
+      })
+
+    const step = (id: string, created: number): SessionMessageAssistant => ({
+      id,
+      type: "assistant",
+      agent: "build",
+      model: { id: "model", providerID: "provider" },
+      content: [
+        {
+          id: `${id}-read`,
+          type: "tool",
+          name: "read",
+          state: { status: "completed", input: {}, content: [{ type: "text", text: "" }], metadata: {} },
+          time: { created },
+        },
+      ],
+      time: { created, completed: created },
+    })
+
+    // A background script's report is grouped, so it starts the group the calls after it join.
+    const script = {
+      id: "script",
+      type: "synthetic",
+      text: "Script finished",
+      description: "Script",
+      metadata: { source: "codemode", state: "completed", jobID: "job" },
+      time: { created: 3 },
+    } satisfies SessionMessageInfo
+
+    expect(spacingUnderReports([prompt, report("report", 1), step("first", 2)])).toEqual(["content"])
+    // A page of history that starts at the report, before its prompt has loaded.
+    expect(spacingUnderReports([report("report", 1), step("first", 2)])).toEqual(["content"])
+    expect(spacingUnderReports([prompt, step("before", 1), report("report", 2), script, step("after", 4)])).toEqual([
+      "content",
+    ])
+
+    // A divider keeps its own room: the row under it takes none.
+    const switched = {
+      id: "switched",
+      type: "model-switched",
+      model: { id: "other", providerID: "provider" },
+      time: { created: 1 },
+    } satisfies SessionMessageInfo
+
+    expect(spacingUnderReports([prompt, switched, step("first", 2)])).toEqual([undefined])
+  })
+
   test("builds current message, parent, context, and row indexes", () => {
     const selectedModel = { id: "selected", providerID: "provider" } satisfies ModelRef
     const assistantModel = { id: "assistant", providerID: "provider", variant: "fast" } satisfies ModelRef
+
     const messages = [
       { id: "agent", type: "agent-switched", agent: "explore", time: { created: 1 } },
       { id: "model", type: "model-switched", model: selectedModel, time: { created: 2 } },
@@ -270,11 +393,13 @@ describe("createTimelineProjection", () => {
         time: { created: 2, completed: 3 },
       },
     ] satisfies SessionMessageInfo[]
+
     const first = createTimelineProjection({
       sessionMessages: messages,
       status: { type: "idle" },
       reasoningMode: "full",
     })
+
     const second = createTimelineProjection({
       sessionMessages: messages,
       status: { type: "idle" },
@@ -317,5 +442,37 @@ describe("createTimelineProjection", () => {
       "assistant-1",
       "assistant-2",
     ])
+  })
+})
+
+describe("reasoningHeading", () => {
+  test("returns the most recent thinking summary heading as sections stream in", () => {
+    const sections = [
+      "**Designing Interactive Experience**\nI'm focusing on crafting a fun, tactile, and interactive visual toy.",
+      "**Analyzing Reading Recommendations**\nI'm currently dissecting whether Luke Parker should read the *Throne of Glass* series.",
+      "**Constructing Reader Tools**\nI'm now building out interactive tools.",
+    ]
+
+    expect(reasoningHeading(sections[0])).toBe("Designing Interactive Experience")
+    expect(reasoningHeading(sections.slice(0, 2).join("\n\n"))).toBe("Analyzing Reading Recommendations")
+    expect(reasoningHeading(sections.join("\n\n"))).toBe("Constructing Reader Tools")
+  })
+
+  test("keeps the previous heading while the next bold heading is still streaming", () => {
+    const text = [
+      "**Designing Interactive Experience**\nI'm focusing on crafting a fun, tactile, and interactive visual toy.",
+      "**Analyzing Reading",
+    ].join("\n\n")
+
+    expect(reasoningHeading(text)).toBe("Designing Interactive Experience")
+  })
+
+  test("returns the latest heading across markdown heading styles and ignores inline bold spans", () => {
+    expect(reasoningHeading("## First step\n\nDetails.\n\n## Second step\n\nMore details.")).toBe("Second step")
+    expect(reasoningHeading("<h2>First step</h2>\n<p>Body</p>\n<h3>Second step</h3>")).toBe("Second step")
+    expect(reasoningHeading("First step\n===\n\nSecond step\n---")).toBe("Second step")
+    expect(
+      reasoningHeading("**Designing Interactive Experience**\n\n**Note** that this line ends with **bold**"),
+    ).toBe("Designing Interactive Experience")
   })
 })

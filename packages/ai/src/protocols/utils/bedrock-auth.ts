@@ -1,6 +1,5 @@
-import { AwsV4Signer } from "aws4fetch"
-import { Effect } from "effect"
-import { Headers } from "effect/unstable/http"
+import { Config, Effect, Option } from "effect"
+import { Headers } from "effect/http"
 import { Auth, type AuthInput } from "../../route/auth.js"
 import { AIError, AuthenticationError } from "../../schema/index.js"
 import { ProviderShared } from "../shared.js"
@@ -37,7 +36,8 @@ export const defaultChain = (options: DefaultChainOptions): Effect.Effect<Creden
   Effect.tryPromise({
     try: async () => {
       const { fromNodeProviderChain } = await import("@aws-sdk/credential-providers")
-      const identity = await fromNodeProviderChain(options.profile === undefined ? {} : { profile: options.profile })()
+      // ignoreCache re-reads shared config and SSO token files, so `aws sso login` takes effect without a restart.
+      const identity = await fromNodeProviderChain({ ignoreCache: true, profile: options.profile })()
       return {
         region: options.region,
         accessKeyId: identity.accessKeyId,
@@ -64,6 +64,7 @@ const signRequest = (input: {
 }) =>
   Effect.tryPromise({
     try: async () => {
+      const { AwsV4Signer } = await import("aws4fetch")
       const signed = await new AwsV4Signer({
         url: input.url,
         method: "POST",
@@ -109,19 +110,33 @@ export const sigV4 = (
     })
   })
 
-/** Bedrock route auth defaults to SigV4 and expects credentials from route configuration. */
-export const auth = sigV4(undefined)
+const env = (name: string) => Config.option(Config.String(name)).pipe(Effect.map(Option.getOrUndefined))
 
-export const resolveRegion = (input: {
+/** The region from settings, else `credentials.region`, `AWS_REGION`, `AWS_DEFAULT_REGION`, then `us-east-1`. */
+export const region = (input: {
   readonly region?: string
   readonly credentials?: { readonly region: string }
-}) =>
-  input.region ?? input.credentials?.region ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? "us-east-1"
+}): string | Effect.Effect<string, Config.ConfigError> => {
+  const configured = input.region ?? input.credentials?.region
+  if (configured !== undefined) return configured
+  return Effect.gen(function* () {
+    return (yield* env("AWS_REGION")) ?? (yield* env("AWS_DEFAULT_REGION")) ?? "us-east-1"
+  })
+}
+
+/** The bearer token: the configured key, else `AWS_BEARER_TOKEN_BEDROCK`. `sigv4` mode ignores both. */
+export const bearerToken = (input: { readonly apiKey?: string }, mode: "bearer" | "sigv4" | undefined) => {
+  if (mode === "sigv4") return Effect.succeed(undefined)
+  // A null key from JSON config falls back like an omitted one.
+  if (input.apiKey !== undefined && input.apiKey !== null) return Effect.succeed(input.apiKey)
+  return env("AWS_BEARER_TOKEN_BEDROCK")
+}
 
 export interface ResolveAuthInput {
   readonly apiKey?: string
   readonly credentials?: Credentials
   readonly profile?: string
+  readonly region?: string
 }
 
 export interface ResolveAuthOptions {
@@ -132,15 +147,34 @@ export interface ResolveAuthOptions {
 }
 
 /**
- * Bearer wins over SigV4 and explicit static credentials win over the default
- * chain, matching the AWS SDK's own precedence for `AWS_BEARER_TOKEN_BEDROCK`.
- * The region is applied to the SigV4 scope so it always matches the endpoint host.
+ * Bearer wins over SigV4 and explicit static credentials win over the default chain, matching the AWS SDK's own
+ * precedence for `AWS_BEARER_TOKEN_BEDROCK`. The region is applied to the SigV4 scope so it always matches the
+ * endpoint host. The environment is read when a request is sent.
  */
-export const resolveAuth = (input: ResolveAuthInput, region: string, options: ResolveAuthOptions = {}) => {
-  const apiKey = options.mode === "sigv4" ? undefined : (input.apiKey ?? process.env.AWS_BEARER_TOKEN_BEDROCK)
-  if (apiKey !== undefined) return Auth.bearer(apiKey)
-  if (input.credentials !== undefined) return sigV4({ ...input.credentials, region }, options)
-  return sigV4(defaultChain({ region, profile: input.profile }), options)
-}
+export const auth = (input: ResolveAuthInput, options: ResolveAuthOptions = {}) =>
+  Auth.custom((request) =>
+    Effect.gen(function* () {
+      const token = yield* bearerToken(input, options.mode)
+      if (token !== undefined) return yield* Auth.toEffect(Auth.bearer(token))(request)
+      const scope = region(input)
+      const resolved = Effect.isEffect(scope) ? yield* scope : scope
+      const source =
+        input.credentials !== undefined
+          ? { ...input.credentials, region: resolved }
+          : defaultChain({ region: resolved, profile: input.profile })
+      return yield* Auth.toEffect(sigV4(source, options))(request)
+    }).pipe(
+      Effect.mapError((error) =>
+        error instanceof AIError
+          ? error
+          : new AIError({
+              reason: new AuthenticationError({
+                message: `Failed to resolve auth config: ${error.message}`,
+                cause: error,
+              }),
+            }),
+      ),
+    ),
+  )
 
 export * as BedrockAuth from "./bedrock-auth.js"

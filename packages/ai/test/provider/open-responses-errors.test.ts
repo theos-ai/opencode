@@ -1,10 +1,13 @@
 import { expect } from "bun:test"
 import { Effect, Schema, Stream } from "effect"
-import { LLM, LLMClient } from "../../src/index.js"
+import { ai } from "../../src/effect.js"
 import { OpenResponses } from "../../src/protocols/open-responses.js"
-import { Azure, Meta, OpenAI, XAI } from "../../src/providers/index.js"
-import { WebSocketTransport } from "../../src/route.js"
-import { configure } from "../../src/providers/openai-compatible-responses.js"
+import { Azure } from "../../src/providers/azure.js"
+import { Meta } from "../../src/providers/meta.js"
+import { OpenAI } from "../../src/providers/openai.js"
+import { XAI } from "../../src/providers/xai.js"
+import { WebSocketTransport } from "../../src/route/transport/index.js"
+import { openaiCompatibleResponses } from "../../src/providers/openai-compatible-responses.js"
 import { it } from "../lib/effect.js"
 import { fixedResponse } from "../lib/http.js"
 import { sseEvents } from "../lib/sse.js"
@@ -35,14 +38,16 @@ it.effect("decodes error frames verbatim in shared SSE and WebSocket decoding", 
   }),
 )
 
-it.effect("reads bare WebSocket error envelopes as error events", () =>
+it.effect("reads untyped error envelopes as error events and ignores other untyped frames", () =>
   Effect.gen(function* () {
     const message = "gRPC error: Response with id=resp_missing not found"
-    for (const error of [{ type: "api_error", message }, message, 42]) {
-      expect(yield* OpenResponses.decodeChannelEvent(JSON.stringify({ error }))).toEqual({ type: "error", error })
-    }
-    for (const frame of [{ error: null }, { message }]) {
-      expect(yield* OpenResponses.decodeChannelEvent(JSON.stringify(frame)).pipe(Effect.flip)).toBeDefined()
+    for (const decode of [decodeEvent, OpenResponses.decodeChannelEvent]) {
+      for (const error of [{ type: "api_error", message }, message, 42]) {
+        expect(yield* decode(JSON.stringify({ error }))).toEqual({ type: "error", error })
+      }
+      for (const frame of [{}, { error: null }, { message }]) {
+        expect(yield* decode(JSON.stringify(frame))).toEqual({ ...frame, type: "ignored" })
+      }
     }
   }),
 )
@@ -87,9 +92,9 @@ it.effect("extracts error details from every shape and falls back to the raw fra
 )
 
 for (const model of [
-  OpenAI.configure({ apiKey: "fixture" }).responses("gpt-5.6-sol"),
-  XAI.configure({ apiKey: "fixture" }).responses("grok-4.6"),
-  Azure.configure({ apiKey: "fixture", resourceName: "fixture" }).responses("deployment"),
+  OpenAI.openai({ apiKey: "fixture" }).model("gpt-5.6-sol"),
+  XAI.xai({ apiKey: "fixture" }).model("grok-4.6"),
+  Azure.azure({ apiKey: "fixture", resourceName: "fixture" }).model("deployment"),
 ]) {
   it.effect(`preserves string error messages and raw bodies through ${model.provider} Responses`, () =>
     Effect.gen(function* () {
@@ -98,10 +103,9 @@ for (const model of [
         open: () => Effect.succeed({ sendText: () => Effect.void, messages: Stream.make(raw), close: Effect.void }),
       })
       for (const options of [{ webSocket }, {}]) {
-        const error = yield* LLMClient.generate(LLM.request({ model, prompt: "Hello" }), options).pipe(
-          Effect.provide(fixedResponse(sseEvents(raw))),
-          Effect.flip,
-        )
+        const error = yield* ai
+          .generate(ai.request({ model, prompt: "Hello" }), options)
+          .pipe(Effect.provide(fixedResponse(sseEvents(raw))), Effect.flip)
         expect(error.reason._tag).toBe("UnknownProvider")
         expect(error.message).toBe("Gateway rejected the request")
         expect(error.reason.body).toBe(raw)
@@ -121,15 +125,16 @@ it.effect("retains classification and original error bodies through Meta and gen
   "diagnostic": "retain-original-frame"
 }`
     for (const model of [
-      Meta.configure({ apiKey: "fixture" }).responses("muse-spark-1.3"),
-      configure({ apiKey: "fixture", provider: "gateway", baseURL: "https://responses.example.test/v1" }).model(
-        "example-model",
-      ),
+      Meta.meta({ apiKey: "fixture" }).model("muse-spark-1.3"),
+      openaiCompatibleResponses({
+        apiKey: "fixture",
+        provider: "gateway",
+        baseURL: "https://responses.example.test/v1",
+      }).model("example-model"),
     ]) {
-      const error = yield* LLMClient.generate(LLM.request({ model, prompt: "Hello" })).pipe(
-        Effect.provide(fixedResponse(sseEvents(raw.replaceAll("\n", "\ndata: ")))),
-        Effect.flip,
-      )
+      const error = yield* ai
+        .generate(ai.request({ model, prompt: "Hello" }))
+        .pipe(Effect.provide(fixedResponse(sseEvents(raw.replaceAll("\n", "\ndata: ")))), Effect.flip)
       expect(error.reason._tag).toBe("ProviderInternal")
       expect(error.message).toBe("server_shutting_down: Server is shutting down. Please retry your request.")
       expect(error.reason.body).toBe(raw)

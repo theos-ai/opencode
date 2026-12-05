@@ -1,7 +1,13 @@
 import { describe, expect } from "bun:test"
-import { Effect, Encoding, Layer, Stream } from "effect"
-import { Speech, SpeechClient, SpeechEvent } from "../src/index.js"
-import { Cartesia, Deepgram, ElevenLabs, Google, OpenAI } from "../src/providers.js"
+import { Effect, Layer, Stream } from "effect"
+import { Base64 } from "effect/encoding"
+import { AI } from "../src/effect.js"
+import { Speech, SpeechEvent } from "../src/speech.js"
+import { Cartesia } from "../src/providers/cartesia.js"
+import { Deepgram } from "../src/providers/deepgram.js"
+import { ElevenLabs } from "../src/providers/elevenlabs.js"
+import { Google } from "../src/providers/google.js"
+import { OpenAI } from "../src/providers/openai.js"
 import { it } from "./lib/effect.js"
 import { dynamicResponse } from "./lib/http.js"
 import { sseEvents } from "./lib/sse.js"
@@ -9,7 +15,7 @@ import { sseEvents } from "./lib/sse.js"
 // Recorded tests in test/provider cover lowering and decoding; these cover what recordings cannot.
 
 const layer = (handler: Parameters<typeof dynamicResponse>[0]) =>
-  SpeechClient.layer.pipe(Layer.provideMerge(dynamicResponse(handler)))
+  AI.layer.pipe(Layer.provideMerge(dynamicResponse(handler)))
 
 const respond = (body: string | ReadableStream<Uint8Array>, contentType: string) =>
   layer((input) => Effect.succeed(input.respond(body, { headers: { "content-type": contentType } })))
@@ -20,21 +26,23 @@ const collect = <E, R>(stream: Stream.Stream<SpeechEvent, E, R>) =>
     Effect.map((events) => Array.from(events)),
   )
 
-const openai = OpenAI.configure({ apiKey: "test", baseURL: "https://openai.test/v1" }).speech("gpt-4o-mini-tts")
-const elevenlabs = ElevenLabs.configure({ apiKey: "test", baseURL: "https://elevenlabs.test" }).speech(
+const openai = OpenAI.openai({ apiKey: "test", baseURL: "https://openai.test/v1" }).model("gpt-4o-mini-tts", {
+  api: "openai-speech",
+})
+const elevenlabs = ElevenLabs.elevenlabs({ apiKey: "test", baseURL: "https://elevenlabs.test" }).model(
   "eleven_flash_v2_5",
+  { api: "elevenlabs-speech" },
 )
-const cartesia = Cartesia.configure({ apiKey: "test", baseURL: "https://cartesia.test" }).speech("sonic-3")
-const google = Google.configure({ apiKey: "test", baseURL: "https://google.test/v1beta" }).speech(
-  "gemini-2.5-flash-preview-tts",
-)
-const google38 = Google.configure({ apiKey: "test", baseURL: "https://google.test/v1beta" }).speech(
-  "gemini-3.8-flash-tts",
-)
-const google38Lite = Google.configure({ apiKey: "test", baseURL: "https://google.test/v1beta" }).speech(
-  "gemini-3.8-flash-lite-tts",
-)
-const deepgram = Deepgram.configure({ apiKey: "test", baseURL: "https://deepgram.test" }).speech("aura-2-thalia-en")
+const cartesia = Cartesia.cartesia({ apiKey: "test", baseURL: "https://cartesia.test" }).model("sonic-3", {
+  api: "cartesia-speech",
+})
+const googleProvider = Google.google({ apiKey: "test", baseURL: "https://google.test/v1beta" })
+const google = googleProvider.model("gemini-2.5-flash-preview-tts", { api: "google-speech" })
+const google38 = googleProvider.model("gemini-3.8-flash-tts", { api: "google-speech" })
+const google38Lite = googleProvider.model("gemini-3.8-flash-lite-tts", { api: "google-speech" })
+const deepgram = Deepgram.deepgram({ apiKey: "test", baseURL: "https://deepgram.test" }).model("aura-2-thalia-en", {
+  api: "deepgram-speech",
+})
 const voice = "JBFqnCBsd6RMkjVDRZzb"
 
 describe("Speech", () => {
@@ -46,7 +54,10 @@ describe("Speech", () => {
           respond(
             JSON.stringify({
               candidates: [
-                { content: { parts: [{ inlineData: { mimeType: "audio/wav", data: Encoding.encodeBase64(bytes) } }] } },
+                {
+                  content: { parts: [{ inlineData: { mimeType: "audio/wav", data: Base64.encode(bytes) } }] },
+                  finishReason: "STOP",
+                },
               ],
             }),
             "application/json",
@@ -57,6 +68,42 @@ describe("Speech", () => {
       expect(response.audio.info?.format).toBe("wav")
       expect(response.audio.info?.encoding).toBeUndefined()
       expect(yield* response.audio.bytes()).toEqual(bytes)
+    }),
+  )
+
+  it.effect("describes OpenAI audio in the format the request body actually asked for", () =>
+    Effect.gen(function* () {
+      const [pcm, wav] = yield* Effect.all([
+        Speech.generate({ model: openai, text: "Hi", format: "mp3", native: { response_format: "pcm" } }),
+        Speech.generate({ model: openai, text: "Hi", http: { body: { response_format: "wav" } } }),
+      ]).pipe(Effect.provide(respond("\u0001\u0002", "application/octet-stream")))
+      expect(pcm.audio.mediaType).toBe("audio/pcm")
+      expect(pcm.audio.info).toEqual({ format: "pcm", encoding: "pcm_s16le", sampleRate: 24000, channels: 1 })
+      expect(wav.audio.mediaType).toBe("audio/wav")
+      expect(wav.audio.info?.format).toBe("wav")
+    }),
+  )
+
+  it.effect("describes Deepgram raw encodings in their default WAV container", () =>
+    Effect.gen(function* () {
+      const response = yield* Speech.generate({ model: deepgram, text: "Hi", native: { encoding: "mulaw" } })
+      expect(response.audio.mediaType).toBe("audio/wav")
+      expect(response.audio.info?.format).toBe("wav")
+    }).pipe(Effect.provide(respond("RIFF....WAVEfmt ", "audio/wav"))),
+  )
+
+  it.effect("always gives headerless Deepgram PCM a sample rate", () =>
+    Effect.gen(function* () {
+      const [requested, defaulted] = yield* Effect.all([
+        Speech.generate({
+          model: deepgram,
+          text: "Hi",
+          native: { encoding: "mulaw", container: "none", sampleRate: 16000 },
+        }),
+        Speech.generate({ model: deepgram, text: "Hi", native: { encoding: "alaw", container: "none" } }),
+      ]).pipe(Effect.provide(respond("\u0001\u0002", "audio/basic")))
+      expect(requested.audio.info).toEqual({ format: "pcm", encoding: "pcm_mulaw", sampleRate: 16000, channels: 1 })
+      expect(defaulted.audio.info).toEqual({ format: "pcm", encoding: "pcm_alaw", sampleRate: 8000, channels: 1 })
     }),
   )
 
@@ -76,6 +123,7 @@ describe("Speech", () => {
       const errors = yield* Effect.all(
         [
           Speech.generate({ model: openai, text: "Hi", timestamps: true }),
+          Speech.generate({ model: openai, text: "Hi", format: "ogg" }),
           Speech.generate({ model: google, text: "Hi", format: "mp3" }),
           Speech.generate({ model: google, text: "Hi", instructions: "Warm." }),
           collect(Speech.stream({ model: elevenlabs, text: "Hi", voice, format: "wav" })),
@@ -87,13 +135,15 @@ describe("Speech", () => {
         [
           ["UnsupportedOperation", "media.timestamps"],
           ["UnsupportedOperation", "media.format"],
+          ["UnsupportedOperation", "media.format"],
           ["UnsupportedOperation", "media.instructions"],
           ["UnsupportedOperation", "media.format"],
           ["UnsupportedOperation", "media.format"],
           ["UnsupportedOperation", "media.voice"],
         ],
       )
-      expect(errors[1].reason).toMatchObject({ provider: "google", route: "google-speech" })
+      expect(errors[1].reason).toMatchObject({ provider: "openai", route: "openai-speech" })
+      expect(errors[2].reason).toMatchObject({ provider: "google", route: "google-speech" })
     }).pipe(Effect.provide(layer(() => Effect.die("an unsupported request reached the network")))),
   )
 
@@ -102,7 +152,10 @@ describe("Speech", () => {
       const bytes = Uint8Array.from([1, 2, 3])
       const gemini = JSON.stringify({
         candidates: [
-          { content: { parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: "AQID" } }] } },
+          {
+            content: { parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: "AQID" } }] },
+            finishReason: "STOP",
+          },
         ],
       })
       const responses = yield* Effect.all([
@@ -163,11 +216,55 @@ describe("Speech", () => {
     }),
   )
 
+  it.effect("ignores unknown OpenAI speech stream events", () =>
+    Effect.gen(function* () {
+      const events = yield* collect(Speech.stream({ model: openai, text: "Hi" })).pipe(
+        Effect.provide(
+          respond(
+            sseEvents(
+              { type: "speech.audio.delta", audio: "AQI=" },
+              { type: "speech.audio.future", value: 1 },
+              { type: "speech.audio.done" },
+            ),
+            "text/event-stream",
+          ),
+        ),
+      )
+      expect(events.map((event) => event.type)).toEqual(["audio-delta", "finish"])
+    }),
+  )
+
+  it.effect("surfaces Gemini speech that ended without STOP instead of returning it as complete", () =>
+    Effect.gen(function* () {
+      const document = (finishReason?: string) =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: { parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: "AQI=" } }] },
+              finishReason,
+            },
+          ],
+        })
+      const withheld = JSON.stringify({ candidates: [{ finishReason: "SAFETY" }] })
+      const generate = (body: string) =>
+        Speech.generate({ model: google, text: "Hi" }).pipe(Effect.provide(respond(body, "application/json")))
+
+      const truncated = yield* generate(document()).pipe(Effect.flip)
+      const partial = yield* generate(document("MAX_TOKENS"))
+      const policy = yield* generate(withheld).pipe(Effect.flip)
+
+      expect(truncated.reason).toMatchObject({ _tag: "InvalidProviderOutput", classification: "incomplete-stream" })
+      expect(yield* partial.audio.bytes()).toEqual(Uint8Array.from([1, 2]))
+      expect(partial.providerMetadata?.google).toMatchObject({ finishReason: "MAX_TOKENS" })
+      expect(policy.reason).toMatchObject({ _tag: "ContentPolicy", body: withheld })
+    }),
+  )
+
   it.effect("parses ElevenLabs timestamped records split across network chunks", () =>
     Effect.gen(function* () {
       const record = (bytes: ReadonlyArray<number>, character: string, start: number) =>
         JSON.stringify({
-          audio_base64: Encoding.encodeBase64(Uint8Array.from(bytes)),
+          audio_base64: Base64.encode(Uint8Array.from(bytes)),
           alignment: {
             characters: [character],
             character_start_times_seconds: [start],
@@ -196,11 +293,11 @@ describe("Speech", () => {
         "timestamps",
         "finish",
       ])
-      expect(events.filter(SpeechEvent.is.timestamps).flatMap((event) => event.items)).toEqual([
+      expect(events.filter((event) => event.type === "timestamps").flatMap((event) => event.items)).toEqual([
         { text: "H", startSeconds: 0, endSeconds: 0.1 },
         { text: "i", startSeconds: 0.1, endSeconds: 0.2 },
       ])
-      const finish = events.find(SpeechEvent.is.finish)
+      const finish = events.find((event) => event.type === "finish")
       expect(yield* finish!.audio.bytes()).toEqual(Uint8Array.from([1, 2, 3]))
     }),
   )

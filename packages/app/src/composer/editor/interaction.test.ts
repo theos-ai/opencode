@@ -1,19 +1,25 @@
 import { expect, test } from "bun:test"
 import { shouldHandlePasteAsAttachment } from "./interaction"
 
-test("leaves paste to the browser when web clipboard data is unavailable", () => {
+test("handles clipboard files, and native images only when the clipboard has no text", () => {
   expect(shouldHandlePasteAsAttachment(clipboard(), false)).toBe(false)
-})
-
-test("uses native image reading only when the clipboard has no text", () => {
   expect(shouldHandlePasteAsAttachment(clipboard(), true)).toBe(true)
   expect(shouldHandlePasteAsAttachment(clipboard(["text/plain"]), true)).toBe(false)
-})
-
-test("handles clipboard files as attachments", () => {
   expect(shouldHandlePasteAsAttachment(clipboard([], [{ kind: "file" }]), false)).toBe(true)
 })
 
+test("pastes rich text as text even when the clipboard also carries a rendered image", () => {
+  const image = [{ kind: "file" }]
+
+  expect(shouldHandlePasteAsAttachment(clipboard(["text/plain", "text/html", "text/rtf", "Files"], image), true)).toBe(
+    false,
+  )
+  expect(shouldHandlePasteAsAttachment(clipboard(["text/plain", "text/rtf", "Files"], image), false)).toBe(false)
+  expect(shouldHandlePasteAsAttachment(clipboard(["text/html", "Files"], image), false)).toBe(true)
+  expect(shouldHandlePasteAsAttachment(clipboard(["text/plain", "text/html", "Files"], image), false)).toBe(true)
+  expect(shouldHandlePasteAsAttachment(clipboard(["text/plain", "Files"], image), false)).toBe(true)
+})
+
 function clipboard(types: string[] = [], items: Array<{ kind: string }> = []) {
-  return { types, items } as unknown as DataTransfer
+  return { types, items }
 }

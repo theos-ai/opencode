@@ -2,11 +2,13 @@ import { NodeFileSystem, NodeHttpServer } from "@effect/platform-node"
 import { ServerProcess } from "@opencode/server/process"
 import { afterAll, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { HttpServer, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { HttpServer, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { createServer } from "node:http"
+import { createConnection } from "node:net"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { brotliCompressSync } from "node:zlib"
 import { WebUi } from "../src/services/web-ui"
 import { it } from "../../core/test/lib/effect"
 
@@ -89,6 +91,50 @@ describe("web UI", () => {
     }).pipe(Effect.provide(NodeFileSystem.layer)),
   )
 
+  test("sends embedded brotli bytes as they are to browsers that accept them", async () => {
+    const script = "console.log('compressed')".repeat(50)
+    const html = "<html><body>compressed</body></html>"
+    const brotli = { "_assets/app.js": brotliCompressSync(script), "index.html": brotliCompressSync(html) }
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const transform = yield* WebUi.handler({ assets: { "_assets/app.js": script, "index.html": html }, brotli })
+          const http = yield* NodeHttpServer.make(createServer, { host: "127.0.0.1", port: 0 })
+          yield* http.serve(transform(Effect.succeed(HttpServerResponse.empty({ status: 404 }))))
+          const origin = HttpServer.formatAddress(http.address)
+          const get = (pathname: string, encoding: string) =>
+            Effect.promise(async () => {
+              const response = await fetch(`${origin}${pathname}`, {
+                headers: { "accept-encoding": encoding },
+                decompress: false,
+              })
+              return { headers: response.headers, body: new Uint8Array(await response.arrayBuffer()) }
+            })
+
+          const encoded = yield* get("/_assets/app.js", "gzip, deflate, br")
+          expect(encoded.headers.get("content-encoding")).toBe("br")
+          expect(encoded.headers.get("vary")).toBe("accept-encoding")
+          expect(encoded.headers.get("content-type")).toContain("javascript")
+          expect(encoded.body).toEqual(new Uint8Array(brotli["_assets/app.js"]))
+
+          yield* Effect.forEach(["gzip", "br;q=0"], (encoding) =>
+            Effect.gen(function* () {
+              const plain = yield* get("/_assets/app.js", encoding)
+              expect(plain.headers.get("content-encoding")).toBeNull()
+              expect(plain.headers.get("vary")).toBe("accept-encoding")
+              expect(new TextDecoder().decode(plain.body)).toBe(script)
+            }),
+          )
+
+          const page = yield* get("/", "br")
+          expect(page.headers.get("content-encoding")).toBeNull()
+          expect(new TextDecoder().decode(page.body)).toBe(html)
+        }),
+      ).pipe(Effect.provide(NodeFileSystem.layer)),
+    )
+  })
+
   test("falls back from API routes to assets and the SPA index", async () => {
     const index = path.join(root, "index.html")
     const asset = path.join(root, "app.js")
@@ -111,7 +157,7 @@ describe("web UI", () => {
             transform(
               Effect.gen(function* () {
                 const request = yield* HttpServerRequest.HttpServerRequest
-                const pathname = new URL(request.url, "http://localhost").pathname
+                const pathname = URL.parse(request.url, "http://localhost")?.pathname
                 if (pathname === "/api/info")
                   return HttpServerResponse.jsonUnsafe({
                     version: "test",
@@ -171,6 +217,12 @@ describe("web UI", () => {
           expect(yield* Effect.promise(() => fallback.text())).toContain("embedded")
           expect(fallback.headers.get("content-security-policy")).toContain("default-src 'self'")
           expect(fallback.headers.get("content-security-policy")).toContain("connect-src * data: blob:")
+          expect(fallback.headers.get("content-security-policy")).toContain("worker-src 'self' blob:")
+          expect(fallback.headers.get("content-security-policy")).toContain("frame-src 'self' blob:")
+          expect(fallback.headers.get("content-security-policy")).toContain("object-src 'self' blob:")
+          // On password-protected servers media elements cannot carry the Authorization header and load from blob:
+          // URLs instead; without media-src blob: video and audio are rejected by the URL safety check.
+          expect(fallback.headers.get("content-security-policy")).toContain("media-src 'self' data: blob:")
 
           const dotted = yield* Effect.promise(() => fetch(`${origin}/workspace/example.js`))
           expect(dotted.status).toBe(200)
@@ -179,6 +231,22 @@ describe("web UI", () => {
           const legacy = yield* Effect.promise(() => fetch(`${origin}/assets/missing.js`))
           expect(legacy.status).toBe(200)
           expect(yield* Effect.promise(() => legacy.text())).toContain("embedded")
+
+          const malformed = yield* Effect.promise(() =>
+            new Promise<number>((resolve, reject) => {
+              const socket = createConnection({ host: "127.0.0.1", port: Number(new URL(origin).port) })
+              let data = ""
+              socket.on("connect", () => {
+                socket.write("GET //a:b/api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+              })
+              socket.on("data", (chunk) => {
+                data += chunk.toString("utf8")
+              })
+              socket.on("end", () => resolve(Number(/^HTTP\/1\.1 (\d{3})/.exec(data)?.[1] ?? 0)))
+              socket.on("error", reject)
+            }),
+          )
+          expect(malformed).toBe(404)
         }),
       ).pipe(Effect.provide(NodeFileSystem.layer)),
     )

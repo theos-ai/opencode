@@ -1,27 +1,32 @@
 import { createMemo, For, Show, createEffect, onMount, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { TextAttributes, ScrollBoxRenderable } from "@opentui/core"
+import { useRenderer } from "@opentui/solid"
 import type { SessionInfo } from "@opencode/client"
 import { useRoute, useRouteData } from "../../../context/route"
 import { useData } from "../../../context/data"
 import { useClient } from "../../../context/client"
 import { useTheme } from "../../../context/theme"
+import { useStorage } from "../../../context/storage"
 import { Locale } from "../../../util/locale"
 import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { sessionFamily } from "../../../util/session"
+import { ownedJobs, sessionFamily } from "../../../util/session"
 
 interface SubagentEntry {
   sessionID: string
   agent: string
   title: string
   status: string
+  // Running jobs in its tree. A subagent stays active while any of them runs.
+  jobs: string[]
   current: boolean
   prefix: string
 }
 
 export function SubagentsTab(props: { sessionID: string }) {
+  const renderer = useRenderer()
   const route = useRouteData("session")
   const data = useData()
   const client = useClient()
@@ -31,12 +36,16 @@ export function SubagentsTab(props: { sessionID: string }) {
   const shortcuts = Keymap.useShortcuts()
 
   const session = createMemo(() => data.session.get(props.sessionID))
-  const [store, setStore] = createStore({ selected: 0, active: true })
+  const [store, setStore] = createStore({ selected: 0 })
+  // The session route remounts on navigation, so the filter lives in TUI memory and only ctrl+a changes it.
+  const [filter, updateFilter] = useStorage().memory("subagents-filter", { initial: { active: true } })
 
   const entries = createMemo<SubagentEntry[]>(() => {
+    if (!composer.active("subagents")) return []
     const current = session()
     if (!current) return []
 
+    const jobs = data.job.list(data.session.root(current.id))
     const result = sessionFamily<SessionInfo>(data.session.list(), current.id).map(
       ({ session, prefix }): SubagentEntry => {
         const title = withTimestampedFallback(session)
@@ -50,13 +59,14 @@ export function SubagentsTab(props: { sessionID: string }) {
               : "Subagent",
           title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
           status: data.session.status(session.id),
+          jobs: ownedJobs(jobs, session.id, (id) => data.session.get(id)?.parentID).map((job) => job.id),
           current: session.id === route.sessionID,
           prefix,
         }
       },
     )
 
-    return result.filter((entry) => (store.active ? entry.status === "running" : entry.status !== "running"))
+    return result.filter((entry) => filter.active === (entry.status === "running" || entry.jobs.length > 0))
   })
 
   let selectedSessionID = ""
@@ -70,7 +80,7 @@ export function SubagentsTab(props: { sessionID: string }) {
     if (!active) {
       if (wasActive) {
         selectedSessionID = ""
-        setStore({ selected: 0, active: true })
+        setStore("selected", 0)
       }
       wasActive = false
       return
@@ -84,7 +94,7 @@ export function SubagentsTab(props: { sessionID: string }) {
       const scrollCurrentIntoView = () => scrollToIndex(next, true)
       scrollCurrentIntoView()
       // The remounted scrollbox finishes layout on the next frame and resets its scroll position.
-      requestAnimationFrame(() => requestAnimationFrame(scrollCurrentIntoView))
+      renderer.requestAnimationFrame(() => renderer.requestAnimationFrame(scrollCurrentIntoView))
     }
     wasActive = true
     if (store.selected >= list.length) moveTo(Math.max(0, list.length - 1))
@@ -117,11 +127,11 @@ export function SubagentsTab(props: { sessionID: string }) {
       hints: () => {
         const entry = selectedEntry()
         return [
-          ...(entry?.status === "running"
+          ...(entry && (entry.status === "running" || entry.jobs.length > 0)
             ? [{ label: "interrupt", shortcut: shortcuts.get("composer.subagent.interrupt") ?? "" }]
             : []),
           {
-            label: `show ${store.active ? "inactive" : "active"}`,
+            label: `show ${filter.active ? "inactive" : "active"}`,
             shortcut: shortcuts.get("composer.subagent.toggle-activity") ?? "",
           },
         ]
@@ -172,7 +182,8 @@ export function SubagentsTab(props: { sessionID: string }) {
         group: "Composer",
         bind: "ctrl+a",
         run() {
-          setStore({ selected: 0, active: !store.active })
+          updateFilter((draft) => (draft.active = !draft.active))
+          setStore("selected", 0)
           scroll?.scrollTo(0)
         },
       },
@@ -182,8 +193,9 @@ export function SubagentsTab(props: { sessionID: string }) {
         group: "Composer",
         run() {
           const entry = selectedEntry()
-          if (!entry || entry.status !== "running") return
-          void client.api.session.interrupt({ sessionID: entry.sessionID })
+          if (!entry) return
+          if (entry.status === "running") void client.api.session.interrupt({ sessionID: entry.sessionID })
+          entry.jobs.forEach((id) => void client.api.experimental.job.cancel({ id }))
         },
       },
     ],
@@ -194,7 +206,7 @@ export function SubagentsTab(props: { sessionID: string }) {
       <scrollbox scrollbarOptions={{ visible: false }} maxHeight={5} ref={(r: ScrollBoxRenderable) => (scroll = r)}>
         <Show
           when={entries().length > 0}
-          fallback={<text fg={theme.text.muted}> No {store.active ? "active" : "inactive"} subagents</text>}
+          fallback={<text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>}
         >
           <For each={entries()}>
             {(entry, index) => {

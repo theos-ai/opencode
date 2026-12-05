@@ -1,14 +1,17 @@
 import { Location } from "@opencode/schema/location"
 import { Context, Schema } from "effect"
-import { HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
+import { HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema, OpenApi } from "effect/http-api"
 import { ServiceUnavailableError } from "../errors.js"
 
 export const LocationQuery = Schema.Struct({
   location: Schema.optional(
     Schema.Struct({
-      directory: Schema.optional(Schema.String),
+      directory: Schema.optional(Schema.String).annotate({ description: "Absolute path of the directory." }),
     }),
-  ),
+  ).annotateKey({
+    description:
+      "Location to run the request in, sent as location[directory]. Omit to use the server's default location.",
+  }),
 }).annotate({ identifier: "LocationQuery" })
 
 export const locationQueryOpenApi = OpenApi.annotations({

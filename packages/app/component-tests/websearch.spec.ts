@@ -1,6 +1,6 @@
-import { expect, story } from "../../storybook/playwright/story"
+import { expect, test } from "../../lab/playwright/test"
 
-story("enables Any only after confirmation and supports resetting the preview", async ({ mount }) => {
+test("enables Any only after confirmation and supports resetting the preview", async ({ mount }) => {
   const component = await mount("app-current-session-surface--web-search-request")
   const card = component.getByRole("region", { name: "Third-party web search" })
   await expect(card.getByRole("button", { name: "Enable", exact: true })).toBeEnabled()
@@ -12,7 +12,7 @@ story("enables Any only after confirmation and supports resetting the preview", 
   await expect(card.getByRole("button", { name: "Enable", exact: true })).toBeEnabled()
 })
 
-story("declining search is an explicit disabled selection", async ({ mount }) => {
+test("declining search is an explicit disabled selection", async ({ mount }) => {
   const component = await mount("app-current-session-surface--web-search-request")
   const card = component.getByRole("region", { name: "Third-party web search" })
   await card.getByRole("button", { name: "Don’t use search", exact: true }).click()
@@ -20,25 +20,30 @@ story("declining search is an explicit disabled selection", async ({ mount }) =>
   await expect(card).toHaveCount(0)
 })
 
-story("sizes provider options to their content", async ({ mount, page }) => {
+test("sizes provider options to their content", async ({ mount, page }) => {
   const component = await mount("app-current-session-surface--web-search-request")
   await component.getByRole("button", { name: "Search provider Any", exact: true }).click()
   const menu = page.getByRole("listbox", { name: "Search provider", exact: true })
   await expect(menu).toBeVisible()
+
   const metrics = await menu.evaluate((listbox) => {
     const items = Array.from(listbox.querySelectorAll('[data-component="menu-v2-item"]'))
+
     const longest = items
       .flatMap((item) => {
         const label = item.querySelector('[data-slot="menu-v2-item-content"]')?.getBoundingClientRect()
         const check = item.querySelector('[data-slot="menu-v2-item-indicator"]')?.getBoundingClientRect()
+
         return label && check ? [{ label, check }] : []
       })
       .toSorted((a, b) => b.label.width - a.label.width)[0]
+
     return {
       width: listbox.getBoundingClientRect().width,
       gap: longest ? longest.check.left - longest.label.right : 0,
     }
   })
+
   expect(metrics.width).toBeLessThan(160)
   expect(metrics.gap).toBe(24)
 })
@@ -46,11 +51,13 @@ story("sizes provider options to their content", async ({ mount, page }) => {
 for (const width of [360, 1200]) {
   for (const direction of ["ltr", "rtl"]) {
     for (const theme of ["light", "dark"]) {
-      story(`selects and confirms a provider at ${width}px in ${direction} ${theme}`, async ({ mount, page }) => {
+      test(`selects and confirms a provider at ${width}px in ${direction} ${theme}`, async ({ mount, page }) => {
         await page.setViewportSize({ width, height: 900 })
+
         const component = await mount("app-current-session-surface--web-search-request", {
           globals: { theme, direction },
         })
+
         const card = component.getByRole("region", { name: "Third-party web search" })
         const select = card.getByRole("button", { name: /^Search provider/ })
         await expect(select).toBeEnabled()

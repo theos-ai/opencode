@@ -24,17 +24,24 @@ describe("ConfigProviderOptionsV1", () => {
     })
   })
 
-  test("keeps model and variant options unchanged", () => {
+  test("moves openai-compatible options the package does not read into the body", () => {
     expect(
-      ConfigProviderOptionsV1.model({
+      ConfigProviderOptionsV1.compatibleModel({
         reasoningEffort: "high",
-        taskBudget: 1024,
-        metadata: { userId: "user" },
+        timeout: 1000,
+        allowed_openai_params: ["reasoning_effort"],
+        chat_template_kwargs: { enable_thinking: true },
       }),
     ).toEqual({
-      reasoningEffort: "high",
-      taskBudget: 1024,
-      metadata: { userId: "user" },
+      settings: { reasoningEffort: "high", timeout: 1000 },
+      body: {
+        allowed_openai_params: ["reasoning_effort"],
+        chat_template_kwargs: { enable_thinking: true },
+      },
+    })
+    expect(ConfigProviderOptionsV1.compatibleModel({ reasoningEffort: "low" })).toEqual({
+      settings: { reasoningEffort: "low" },
+      body: undefined,
     })
   })
 

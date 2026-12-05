@@ -1,8 +1,9 @@
-import { pathKey } from "@/workspaces/path-key"
+import { containsDirectory, sameDirectory } from "@opencode/util/path"
 import type { WorkspaceDefaultDestination, WorkspaceLastUsed } from "@/settings/model"
 import type { SessionInfo, WorktreeDirectory } from "@opencode/client/promise"
 
 type WorkspaceProject = {
+  id?: string
   worktree: string
   sandboxes?: readonly string[]
   worktrees?: readonly WorktreeDirectory[]
@@ -10,6 +11,17 @@ type WorkspaceProject = {
 
 export function workspaceDirectories(project: WorkspaceProject) {
   return (project.sandboxes ?? []).filter((directory) => !sameDirectory(project.worktree, directory))
+}
+
+/** Every non-root directory a new session can run in, from the server inventory and the project's cached lists. */
+export function workspaceSelectionDirectories(project: WorkspaceProject, listed: readonly WorktreeDirectory[]) {
+  return [
+    ...listed.map((item) => item.directory),
+    ...(project.worktrees ?? []).map((item) => item.directory),
+    ...(project.sandboxes ?? []),
+  ]
+    .filter((directory) => !sameDirectory(project.worktree, directory))
+    .filter((directory, index, items) => items.findIndex((item) => sameDirectory(item, directory)) === index)
 }
 
 export function managedWorkspaceDirectories(project: WorkspaceProject) {
@@ -30,6 +42,7 @@ export function filterWorkspaceInventory<T extends { project: { id: string } }>(
   project: string,
 ) {
   if (project === "all") return [...workspaces]
+
   return workspaces.filter((workspace) => workspace.project.id === project)
 }
 
@@ -44,26 +57,26 @@ export function mergeWorkspaceSessionInventory(server: readonly SessionInfo[], c
   const sessions = new Map(server.map((session) => [session.id, session]))
   cached.forEach((session) => {
     const current = sessions.get(session.id)
+
     if (!current || session.time.updated > current.time.updated) sessions.set(session.id, session)
   })
-  return [...sessions.values()]
-}
 
-export function removeWorkspacesSequentially<T>(workspaces: readonly T[], remove: (workspace: T) => Promise<void>) {
-  return workspaces.reduce((previous, workspace) => previous.then(() => remove(workspace)), Promise.resolve())
+  return [...sessions.values()]
 }
 
 export type WorkspaceDeleteInspection = {
   active: boolean
   linked: boolean
   dirty: boolean
+  /** Git couldn't check for changes, because the project's checkout that holds the worktree's repository is gone. */
+  unchecked: boolean
 }
 
 export function inspectWorkspaceDeletion(input: {
   workspace: string
   activeDirectory?: string
   sessions: readonly SessionInfo[]
-  status: "clean" | "dirty"
+  status: "clean" | "dirty" | "unchecked"
 }): WorkspaceDeleteInspection {
   return {
     active: !!input.activeDirectory && containsDirectory(input.workspace, input.activeDirectory),
@@ -72,37 +85,29 @@ export function inspectWorkspaceDeletion(input: {
         session.time.archived === undefined && containsDirectory(input.workspace, session.location.directory),
     ),
     dirty: input.status === "dirty",
+    unchecked: input.status === "unchecked",
   }
 }
 
 export function isWorkspaceDirectory(project: WorkspaceProject | undefined, directory: string) {
   if (!project || sameDirectory(project.worktree, directory)) return false
+
   return workspaceDirectories(project).some((workspace) => containsDirectory(workspace, directory))
 }
 
 export function isProjectDirectory(project: WorkspaceProject | undefined, directory: string) {
-  if (!project) return false
+  if (!project || project.id === "global") return false
+
   return [project.worktree, ...(project.sandboxes ?? [])].some((root) => containsDirectory(root, directory))
-}
-
-export function containsDirectory(parent: string, child: string) {
-  const normalize = (value: string) => {
-    const key = pathKey(value)
-    return /^[a-z]:\//i.test(key) || key.startsWith("//") ? key.toLowerCase() : key
-  }
-  const root = normalize(parent)
-  const target = normalize(child)
-  return target === root || target.startsWith(root.endsWith("/") ? root : `${root}/`)
-}
-
-export function sameDirectory(a: string, b: string) {
-  return containsDirectory(a, b) && containsDirectory(b, a)
 }
 
 export function isWorkspaceSelection(project: WorkspaceProject | undefined, selection: string) {
   if (selection === "main" || selection === "create") return true
+
   if (!project) return false
+
   if (sameDirectory(project.worktree, selection)) return true
+
   return isWorkspaceDirectory(project, selection)
 }
 
@@ -115,6 +120,8 @@ export function workspaceDefaultSelection(
   lastUsed: WorkspaceLastUsed | undefined,
 ) {
   if (setting === "local") return "main"
+
   if (setting === "new") return "create"
+
   return lastUsed === "workspace" ? "create" : "main"
 }

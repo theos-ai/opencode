@@ -5,6 +5,7 @@ import type {
   FormInfo,
   SessionFormReplyInput,
   IntegrationInfo,
+  JobInfo,
   LocationRef,
   McpResource,
   McpServer,
@@ -109,6 +110,10 @@ export interface Data {
       sync(projectID: string): Promise<void>
       invalidate(projectID: string): void
     }
+  }
+  readonly job: {
+    /** Running background jobs owned by the session or any session below it. Experimental. */
+    list(sessionID: string): JobInfo[]
   }
   readonly shell: {
     list(location?: LocationRef): ShellInfo[]
@@ -361,11 +366,34 @@ export interface DialogSelectOption<Value> {
   readonly disabled?: boolean
 }
 
+export type DialogSelectAction<Value> = {
+  readonly bind: string
+  readonly title: string
+  readonly side?: "left" | "right"
+} & (
+  | {
+      /** Unavailable while no option is selected. */
+      readonly selection?: "required"
+      readonly onTrigger: (value: Value) => void
+    }
+  | {
+      readonly selection: "none"
+      readonly onTrigger: () => void
+    }
+)
+
 export interface DialogSelectOptions<Value> {
   readonly title: string
   readonly placeholder?: string
   readonly options: readonly DialogSelectOption<Value>[]
   readonly current?: Value
+  /** Returns matching options in display order, including for an empty query. Receives only enabled options. Results are listed flat. */
+  readonly search?: (
+    query: string,
+    options: readonly DialogSelectOption<Value>[],
+  ) => readonly DialogSelectOption<Value>[]
+  /** Footer actions, also triggered by their bindings. Triggering one does not close the dialog. */
+  readonly actions?: readonly DialogSelectAction<Value>[]
 }
 
 export interface Dialog {
@@ -438,8 +466,13 @@ export interface KeymapActive {
 }
 
 export interface Keymap {
-  /** Creates a reactive keymap layer owned by the calling component. */
-  layer(input: () => KeymapLayer): void
+  /**
+   * Creates a reactive keymap layer. It is removed when the plugin deactivates, or earlier when the component or reactive
+   * computation that created it is disposed. The factory must be pure. It runs once untracked for initial command-shape
+   * validation, then reactively. Initial command-shape errors throw synchronously. OpenTUI handles binding-parse errors.
+   * Errors from later reactive updates follow Solid's error handling.
+   */
+  layer(factory: () => KeymapLayer): void
   /** Dispatches a reachable command by ID. */
   dispatch(id: string, input?: string): void
   /** Returns every formatted shortcut for a registered command. */
@@ -513,6 +546,9 @@ export interface UI {
   readonly slot: (claim: SlotClaim) => () => void
 }
 
+/** Inline math's TeX, without delimiters, as one row of text; undefined shows the TeX as typed. */
+export type InlineMathRenderer = (tex: string) => string | undefined
+
 export interface Context {
   readonly options: Readonly<Record<string, any>>
   readonly location: LocationRef | undefined
@@ -525,6 +561,11 @@ export interface Context {
   readonly themeMode: "dark" | "light"
   readonly markdown: {
     registerCodeBlockRenderer(language: string, render: MarkdownCodeBlockRenderer): () => void
+    /**
+     * Draws inline math, `$…$` and `\(…\)`, in rendered Markdown; `$$…$$` and `\[…\]` reach the `math`
+     * code-block renderer. The last plugin to register wins. The returned function unregisters it.
+     */
+    registerInlineMathRenderer(render: InlineMathRenderer): () => void
   }
   readonly keymap: Keymap
   readonly storage: Storage

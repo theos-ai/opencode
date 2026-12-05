@@ -1,18 +1,26 @@
 import { Context, Effect, Layer } from "effect"
 import { Agent } from "./agent.js"
+import { App } from "./app.js"
+import { Artifact } from "./artifact.js"
 import { AISDK } from "./aisdk.js"
 import { Model } from "./model.js"
 import { Provider } from "./provider.js"
 import { Command } from "./command.js"
+import { CodeModeSnapshotSweep } from "./codemode/snapshot-sweep.js"
 import { Config } from "./config.js"
+import { Flag } from "./flag.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Node } from "@opencode/util/effect/app-node"
 import { FileMutation } from "./file-mutation.js"
+import { FileWrite } from "./file-write.js"
+import { Environments } from "./environments.js"
 import { Environment } from "./environment/index.js"
 import { Formatter } from "./formatter.js"
 import { FileSystem } from "./filesystem.js"
 import { FileSystemSearch } from "./filesystem/search.js"
 import { Generate } from "./generate.js"
+import { Voice } from "./voice.js"
+import { UsageLimits } from "./usage-limits.js"
 import { Form } from "./form.js"
 import { Image } from "./image.js"
 import { LocationWatcher } from "./filesystem/location-watcher.js"
@@ -35,6 +43,7 @@ import { Reference } from "./reference.js"
 import { Rpc } from "./rpc.js"
 import { WebSearch } from "./websearch.js"
 import { ReferenceInstructions } from "./reference/instructions.js"
+import { ServerHandoff } from "./codemode/handoff-signal.js"
 import { SessionRunnerLLM } from "./session/runner/llm.js"
 import { SessionRunnerModel } from "./session/runner/model.js"
 import { SessionCompaction } from "./session/compaction.js"
@@ -45,10 +54,8 @@ import { SkillInstructions } from "./skill/instructions.js"
 import { Snapshot } from "./snapshot.js"
 import { InstructionDiscovery } from "./instruction-discovery.js"
 import { InstructionBuiltIns } from "./instructions/builtins.js"
-import { InstructionEntry } from "./session/instruction-entry.js"
 import { SessionInstructions } from "./session/instructions.js"
 import { McpTool } from "./tool/mcp.js"
-import { ReadToolFileSystem } from "./tool/read-filesystem.js"
 import { Tool } from "./tool.js"
 import { ToolOutput } from "./tool-output.js"
 import { Vcs } from "./vcs.js"
@@ -57,11 +64,15 @@ export * as Instance from "./instance.js"
 export { Service, node, type Interface } from "./instance/service.js"
 
 const nodes = [
+  App.node,
   Location.node,
   LocationLifecycle.node,
   Environment.node,
+  Environments.node,
   Config.node,
+  Flag.node,
   Agent.node,
+  Artifact.node,
   Command.node,
   Reference.node,
   Rpc.node,
@@ -86,18 +97,20 @@ const nodes = [
   InstructionDiscovery.node,
   FileAccess.node,
   FileMutation.node,
+  FileWrite.node,
   Formatter.node,
   Mcp.node,
   Permission.node,
   Tool.node,
+  CodeModeSnapshotSweep.node,
   ToolOutput.node,
   Image.node,
   SkillInstructions.node,
   ReferenceInstructions.node,
-  InstructionEntry.node,
   Form.node,
   Generate.node,
-  ReadToolFileSystem.node,
+  Voice.node,
+  UsageLimits.node,
   McpTool.node,
   SessionInstructions.node,
   SessionRunnerModel.node,
@@ -106,6 +119,7 @@ const nodes = [
   SessionContext.node,
   Snapshot.node,
   SessionRunnerLLM.node,
+  ServerHandoff.node,
   Vcs.node,
   // Start repository watches only after boot-critical filesystem and Git work.
   LocationWatcher.node,
@@ -114,7 +128,7 @@ const nodes = [
 export const graph = LayerNode.group(nodes)
 
 export type Services = LayerNode.Output<typeof graph>
-export type Error = Layer.Error<ReturnType<typeof layer>>
+export type Error = FileSystem.DirectoryNotFoundError
 
 export interface Options {
   // Plugins this instance is born with; empty and absent are equivalent.
@@ -129,7 +143,19 @@ export interface Options {
   // AGENTS.md instructions — that is session-time context, not boot-time
   // population.
   readonly discovery?: boolean
+  // Child replacements for this instance (or all replacements when `host` is omitted). With `host`, global
+  // replacements are rejected because the host already built them into `host.context`.
   readonly replacements?: LayerNode.Replacements
+  // Global services and inherited replacements the host built once for all of its instances (see `globals`).
+  // Without it, the instance builds its globals through the enclosing memo map.
+  readonly host?: LayerNode.Host
+}
+
+/** The global nodes instances read from `hostContext`, which a host builds with its `replacements`. */
+export function globals(replacements: LayerNode.Replacements = []) {
+  return LayerNode.group(
+    LayerNode.tagged(LayerNode.group([graph, ...Location.dependencies]), Node.tags.values.global, replacements),
+  )
 }
 
 // Vanilla neutralizes the discovery inputs; the plugin list stays untouched.
@@ -145,20 +171,34 @@ const vanillaReplacements: LayerNode.Replacements = [
 ]
 
 // One instance is one compiled, fresh copy of the graph standing on a directory.
-export function layer(ref: Location.Ref, options: Options = {}): Layer.Layer<Services> {
+export function layer(ref: Location.Ref, options: Options = {}): Layer.Layer<Services, Error> {
   const startedAt = performance.now()
   // Ordered: vanilla defaults, then caller replacements (which win over the
   // defaults), then instance bindings (which win over everything).
   const replacements: LayerNode.Replacements = [
     ...(options.discovery === false ? vanillaReplacements : []),
     ...(options.replacements ?? []),
-    Location.node.replace(Location.boundNode(ref, { discovery: options.discovery })),
+    Location.node.replace(Location.boundNode(ref)),
     InstancePlugins.node.replace(InstancePlugins.bound(options.plugins ?? [])),
   ]
 
-  return LayerNode.compile(graph, { replacements, shared: Node.tags.values.global }).pipe(
-    // Instance boot failures are defects; provided operations retain their typed errors.
-    Layer.orDie,
+  return (
+    options.host
+      ? LayerNode.compileChild(graph, { host: options.host, replacements })
+      : LayerNode.compile(graph, { replacements, shared: Node.tags.values.global })
+  ).pipe(
+    // A missing directory is expected; other instance boot failures remain defects.
+    Layer.catchCause(
+      (cause): Layer.Layer<Services, Error> =>
+        Layer.unwrap(
+          Effect.failCause(cause).pipe(
+            Effect.catch(
+              (error): Effect.Effect<never, Error> =>
+                error instanceof FileSystem.DirectoryNotFoundError ? Effect.fail(error) : Effect.die(error),
+            ),
+          ),
+        ),
+    ),
     Layer.tap((context) => Effect.addFinalizer(() => Context.get(context, LocationLifecycle.Service).shutdown)),
     Layer.tap(() =>
       Effect.logInfo("location services booted", {

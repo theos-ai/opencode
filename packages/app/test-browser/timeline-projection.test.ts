@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionMessageAssistant, SessionMessageInfo, SessionStatus } from "@opencode/client/promise"
-import { createRoot } from "solid-js"
+import { createComputed, createRoot } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import {
   createReactiveTimelineProjection,
@@ -9,6 +9,8 @@ import {
   TimelineRow,
   type ReasoningMode,
 } from "@opencode/session-ui/timeline/projection"
+import { createNextTimelineProjection } from "@opencode/session-ui/timeline-next"
+import { timelinePresets } from "@opencode/session-ui/timeline/detail"
 import { createTimelineProjection } from "../src/session/timeline/projection"
 
 const assistant = (id: string, content: SessionMessageAssistant["content"]): SessionMessageAssistant => ({
@@ -25,7 +27,8 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
     test("only crosses the renderable boundary on text deltas, while retaining live content", () => {
       createRoot((dispose) => {
         let visits = 0
-        const [state, setState] = createStore({
+
+        const [state, setState] = createStore<{ messages: SessionMessageInfo[] }>({
           messages: [
             {
               id: "old",
@@ -33,22 +36,25 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
               text: "history",
               get time() {
                 visits++
+
                 return { created: 0 }
               },
             },
             assistant("old-answer", [{ type: "text", text: "History remains visible." }]),
             { id: "user", type: "user", text: "question", time: { created: 1 } },
             assistant("answer", [{ type: "text", text: "" }]),
-          ] as SessionMessageInfo[],
+          ],
         })
+
         const projection = factory({
           sessionMessages: () => state.messages,
           status: () => ({ type: "busy" }),
           reasoningMode: () => "compact",
           shellToolDefaultOpen: () => false,
           editToolDefaultOpen: () => false,
-          pendingUserMessageIDs: () => new Set(),
+          pendingInputIDs: () => new Set(),
         })
+
         const update = (text: string) =>
           setState(
             "messages",
@@ -57,6 +63,7 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
               if (message.type === "assistant" && message.content[0].type === "text") message.content[0].text = text
             }),
           )
+
         const empty = projection.rows()
         visits = 0
         update(" \n\t")
@@ -82,7 +89,14 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
 
     test("matches full construction through grouping, notices, history and preference transitions", () => {
       createRoot((dispose) => {
-        const [state, setState] = createStore({
+        const [state, setState] = createStore<{
+          messages: SessionMessageInfo[]
+          status: SessionStatus
+          reasoning: ReasoningMode
+          shell: boolean
+          edit: boolean
+          pending: Set<string>
+        }>({
           messages: [
             assistant("answer", [
               { type: "reasoning", text: "Inspect the source", time: { created: 1 } },
@@ -109,22 +123,25 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
                 time: { created: 1 },
               },
             ]),
-          ] as SessionMessageInfo[],
-          status: { type: "busy" } as SessionStatus,
-          reasoning: "compact" as ReasoningMode,
+          ],
+          status: { type: "busy" },
+          reasoning: "compact",
           shell: false,
           edit: false,
           pending: new Set<string>(),
         })
+
         const projection = factory({
           sessionMessages: () => state.messages,
           status: () => state.status,
           reasoningMode: () => state.reasoning,
           shellToolDefaultOpen: () => state.shell,
           editToolDefaultOpen: () => state.edit,
-          pendingUserMessageIDs: () => state.pending,
+          pendingInputIDs: () => state.pending,
         })
+
         let previous: TimelineRow.TimelineRow[] | undefined
+
         const verify = () => {
           const full = Timeline.constructSessionMessageRows(
             state.messages,
@@ -134,6 +151,7 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
             state.shell,
             state.edit,
           )
+
           previous = reuseTimelineRows(previous, full.rows)
           expect(projection.rows()).toEqual(previous)
           expect(projection.activeMessageID()).toBe(full.activeMessageID)
@@ -149,6 +167,7 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
             expect(projection.rowByKey().get(TimelineRow.key(row))).toBe(projection.rows()[index])
           })
         }
+
         const change = (update: (message: SessionMessageAssistant) => void) => {
           setState(
             "messages",
@@ -159,6 +178,7 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
           )
           verify()
         }
+
         verify()
         change((message) => {
           if (message.content[2].type === "text") message.content[2].text = "Split the context group"
@@ -215,6 +235,7 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
         verify()
         change((message) => {
           const tool = message.content.at(-1)
+
           if (tool?.type === "tool" && tool.state.status === "completed")
             tool.state.metadata = { files: [{ status: "modified" }] }
         })
@@ -224,6 +245,7 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
         expect(projection.rows().at(-1)?._tag).toBe("Thinking")
         change((message) => {
           const part = message.content.at(-1)
+
           if (part?.type === "reasoning") part.time = { created: 3, completed: 4 }
         })
         change((message) => {
@@ -290,3 +312,52 @@ for (const factory of [createTimelineProjection, createReactiveTimelineProjectio
     })
   })
 }
+
+test("the New timeline drops a thought that ends without text in one step", () => {
+  createRoot((dispose) => {
+    const [state, setState] = createStore<{ messages: SessionMessageInfo[] }>({
+      messages: [{ id: "user", type: "user", text: "question", time: { created: 1 } }],
+    })
+
+    const projection = createNextTimelineProjection({
+      sessionMessages: () => state.messages,
+      status: () => ({ type: "busy" }),
+      timelineDetail: () => timelinePresets.find((preset) => preset.id === "compact")!.value,
+    })
+
+    const published: string[][] = []
+
+    // Row renderers read the messages and the rows together. That builds the rows of a new step before its thought's
+    // visibility is watched, so the rows hear that the thought ended before its visibility does.
+    createComputed(() => {
+      projection.messageByID()
+      published.push(projection.rows().map(TimelineRow.key))
+    })
+
+    // The step and its thought arrive as events, after the projection exists.
+    setState("messages", 1, assistant("answer", []))
+    setState(
+      "messages",
+      1,
+      produce((message) => {
+        if (message.type === "assistant") message.content.push({ type: "reasoning", text: "", time: { created: 2 } })
+      }),
+    )
+    expect(published.at(-1)).toEqual(["user-message:user", "thinking:user"])
+    published.length = 0
+
+    // Some providers stream thinking with no readable text, so the thought ends as empty as it started.
+    setState(
+      "messages",
+      1,
+      produce((message) => {
+        if (message.type === "assistant" && message.content[0].type === "reasoning")
+          message.content[0].time = { created: 2, completed: 3 }
+      }),
+    )
+
+    // Rows built from the thought's old visibility would publish it once more, as a row nothing can draw.
+    expect(published).toEqual([["user-message:user"]])
+    dispose()
+  })
+})

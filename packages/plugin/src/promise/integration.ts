@@ -1,5 +1,6 @@
 import type { ConnectionInfo } from "@opencode/client"
 import type { IntegrationApi } from "@opencode/client/promise/api"
+import { Connection } from "@opencode/schema/connection"
 import { Credential } from "@opencode/schema/credential"
 import { Form } from "@opencode/schema/form"
 import type { Transform } from "./registration.js"
@@ -26,6 +27,13 @@ export interface IntegrationKeyMethod {
   readonly form?: Form.Fields
 }
 
+export interface IntegrationExternalMethod {
+  readonly id: string
+  readonly type: "external"
+  readonly label: string
+  readonly form?: Form.Fields
+}
+
 export interface IntegrationEnvMethod {
   readonly type: "env"
   readonly names: ReadonlyArray<string>
@@ -35,6 +43,7 @@ export type IntegrationMethod =
   | IntegrationOAuthMethod
   | IntegrationCommandMethod
   | IntegrationKeyMethod
+  | IntegrationExternalMethod
   | IntegrationEnvMethod
 
 export type IntegrationOAuthAuthorization = {
@@ -45,6 +54,11 @@ export type IntegrationOAuthAuthorization = {
   | {
       readonly mode: "auto"
       readonly callback: Promise<Credential.OAuth>
+      /**
+       * Accepts the redirect URL a user pasted when the browser could not reach this machine, and settles `callback`
+       * with it. Check the URL's `state` as the browser path does; a rejection rejects only this paste.
+       */
+      readonly submit?: (redirect: string) => Promise<void>
     }
   | {
       readonly mode: "code"
@@ -57,6 +71,8 @@ export type IntegrationOAuthMethodRegistration = {
   readonly method: IntegrationOAuthMethod
   readonly authorize: (answer: Form.Answer) => Promise<IntegrationOAuthAuthorization>
   readonly refresh?: (credential: Credential.OAuth) => Promise<Credential.OAuth>
+  /** Signs the credential out remotely before it is removed. A rejection is logged and the credential is still removed. */
+  readonly revoke?: (credential: Credential.OAuth) => Promise<void>
   readonly label?: (credential: Credential.OAuth) => string | undefined
 }
 
@@ -67,6 +83,7 @@ export type IntegrationMethodRegistration =
       readonly integrationID: string
       readonly method: IntegrationKeyMethod
     }
+  | { readonly integrationID: string; readonly method: IntegrationExternalMethod }
   | { readonly integrationID: string; readonly method: IntegrationEnvMethod }
 
 export interface IntegrationEditor {
@@ -87,5 +104,11 @@ export interface IntegrationDomain extends Omit<IntegrationApi, "wellknown"> {
   readonly connection: {
     readonly active: (integrationID: string) => Promise<ConnectionInfo | undefined>
     readonly resolve: (connection: ConnectionInfo) => Promise<Credential.Value | undefined>
+    /** Reports a problem with a connection, such as a required sign-in; `undefined` clears it. */
+    readonly status: (input: {
+      readonly integrationID: string
+      readonly connection: ConnectionInfo
+      readonly status: Connection.Status | undefined
+    }) => Promise<void>
   }
 }

@@ -15,6 +15,7 @@ const projectLayer = Layer.succeed(
     list: () => Effect.succeed([]),
     update: () => Effect.die("not implemented"),
     activate: () => Effect.void,
+    sweep: () => Effect.void,
     resolve: () =>
       Effect.succeed({
         id: Project.ID.make("project"),
@@ -40,6 +41,19 @@ describe("Location", () => {
         type: "git",
         store: AbsolutePath.make("/repo/.git"),
       })
+    }),
+  )
+
+  it.effect("does not probe host git metadata when binding a remote workspace location", () =>
+    Effect.gen(function* () {
+      const remoteRef = { directory: AbsolutePath.make(import.meta.dir), workspaceID }
+      const location = yield* Location.Service.pipe(Effect.provide(AppNodeBuilder.build(Location.boundNode(remoteRef))))
+
+      expect(location.directory).toBe(remoteRef.directory)
+      expect(location.workspaceID).toBe(workspaceID)
+      expect(location.project.directory).toBe(remoteRef.directory)
+      expect(location.project.canonical).toBe(remoteRef.directory)
+      expect(location.vcs).toBeUndefined()
     }),
   )
 })

@@ -7,10 +7,15 @@ type ResolvedInput = Omit<Info, "attention" | "keybinds" | "leader"> & {
   leader?: { timeout?: number }
 }
 
-export function createTuiResolvedConfig(input: ResolvedInput = {}, options?: { terminal?: boolean }) {
-  const config = resolve(input, { terminalSuspend: process.platform !== "win32", environment: {} })
-  return {
-    ...config,
-    session: { ...config.session, terminal: options?.terminal ?? config.session.terminal },
-  }
+// Tests were written for the previous designs and theme, so they keep new designs off and use
+// opencode-classic unless they choose otherwise.
+export function createTuiResolvedConfig(input: ResolvedInput = {}) {
+  return resolve(
+    {
+      ...input,
+      experimental: { "new-designs": false, ...input.experimental },
+      theme: { name: "opencode-classic", ...input.theme },
+    },
+    { terminalSuspend: process.platform !== "win32", environment: {} },
+  )
 }

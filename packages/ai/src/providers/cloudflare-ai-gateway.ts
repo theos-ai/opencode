@@ -1,160 +1,120 @@
-import { Schema, type Config, type Redacted } from "effect"
+import type { Config, Redacted } from "effect"
+import { AnthropicMessages } from "../protocols/anthropic-messages.js"
+import { CloudflareRunDecisions } from "../protocols/cloudflare-run-decisions.js"
+import { OpenAIChat } from "../protocols/openai-chat.js"
+import { OpenAIResponses } from "../protocols/openai-responses.js"
 import type { ProviderPackage } from "../provider-package.js"
-import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "../protocols/index.js"
+import { Provider } from "../provider.js"
 import { Auth } from "../route/auth.js"
-import type { AtLeastOne, ProviderAuthOption } from "../route/auth-options.js"
-import type { RouteDefaultsInput } from "../route/client.js"
-import { ProviderConfigurationError, ProviderID, type ModelID } from "../schema/index.js"
-import type { OpenAIProviderOptionsInput } from "./openai-options.js"
+import { encodeJson } from "../utils/json.js"
+import { statelessResponses } from "./open-responses-options.js"
+import type { OpenAINativeOptionsInput } from "./openai-options.js"
+import { CloudflareShared } from "./cloudflare-shared.js"
 
-export const id = ProviderID.make("cloudflare-ai-gateway")
-export const authEnvVars = ["CLOUDFLARE_API_TOKEN", "CF_AIG_TOKEN"] as const
+const ID = "cloudflare-ai-gateway"
 
-type GatewayURL = AtLeastOne<{
-  readonly accountId: string
-  readonly baseURL: string
-}>
+type AtLeastOne<T> = { [K in keyof T]: Required<Pick<T, K>> & Partial<Omit<T, K>> }[keyof T]
 
-type GatewayOptions = {
-  readonly gatewayId?: string
-  readonly metadata?: unknown
-  readonly cacheTtl?: number
-  readonly cacheKey?: string
-  readonly skipCache?: boolean
-  readonly collectLog?: boolean
-}
-
-export type LanguageModelOptions = GatewayURL &
-  GatewayOptions &
-  Omit<RouteDefaultsInput, "providerOptions"> &
-  ProviderAuthOption<"optional"> & {
+/**
+ * Cloudflare AI Gateway on `accountId`. Chat and Run API decisions go through the gateway's REST API; Anthropic
+ * Messages and OpenAI Responses go to the provider-native gateway endpoints, because the REST API rejects parts of
+ * their request shapes (system prompt blocks, `minimal` reasoning effort). A custom `baseURL` stands in for the
+ * REST API, so every model keeps using it.
+ */
+export const cloudflareAIGateway = ({
+  accountId,
+  baseURL,
+  gatewayApiKey,
+  gatewayId,
+  metadata,
+  cacheTtl,
+  cacheKey,
+  skipCache,
+  collectLog,
+  headers,
+  ...settings
+}: Provider.Settings<OpenAINativeOptionsInput> &
+  AtLeastOne<{ readonly accountId: string; readonly baseURL: string }> & {
     readonly gatewayApiKey?: string | Redacted.Redacted | Config.Config<string | Redacted.Redacted>
-    readonly providerOptions?: OpenAIProviderOptionsInput
+    readonly gatewayId?: string
+    readonly metadata?: unknown
+    readonly cacheTtl?: number
+    readonly cacheKey?: string
+    readonly skipCache?: boolean
+    readonly collectLog?: boolean
+  }) => {
+  const key = gatewayApiKey ?? settings.apiKey
+  const gateway = gatewayId?.trim() || "default"
+  const location = { accountId, baseURL }
+  const passthrough = (provider: "anthropic/v1" | "openai") => {
+    const account = CloudflareShared.accountId(location, ID, "CloudflareAIGateway")
+    return typeof account === "string"
+      ? `https://gateway.ai.cloudflare.com/v1/${encodeURIComponent(account)}/${encodeURIComponent(gateway)}/${provider}`
+      : account
   }
-
-export type Settings = ProviderPackage.Settings &
-  OpenAIProviderOptionsInput &
-  GatewayURL &
-  GatewayOptions & {
-    readonly apiKey?: string
-    readonly gatewayApiKey?: string
+  const native = baseURL === undefined
+  const gatewayAuth = {
+    auth: Auth.fromAuthentication(
+      Provider.apiKey(CloudflareShared.gatewayAuthEnvVars, { header: "cf-aig-authorization", prefix: "Bearer " }),
+      key,
+    ),
   }
-
-export const baseURL = (input: GatewayURL) => {
-  if (input.baseURL) return input.baseURL
-  if (!input.accountId)
-    throw new ProviderConfigurationError({
-      provider: id,
-      message: "CloudflareAIGateway.configure requires accountId unless baseURL is supplied",
-    })
-  return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(input.accountId)}/ai/v1`
-}
-
-export const responsesRoute = OpenAIResponses.route.with({
-  id: "cloudflare-ai-gateway-responses",
-  provider: id,
-  endpoint: { baseURL: undefined },
-})
-
-export const messagesRoute = AnthropicMessages.route.with({
-  id: "cloudflare-ai-gateway-messages",
-  provider: id,
-  endpoint: { baseURL: undefined },
-})
-
-export const route = OpenAIChat.route.with({
-  id: "cloudflare-ai-gateway-chat",
-  provider: id,
-  endpoint: { baseURL: undefined },
-})
-
-export const routes = [responsesRoute, messagesRoute, route]
-
-const auth = (input: LanguageModelOptions) => {
-  if ("auth" in input && input.auth) return input.auth
-  return Auth.optional(input.gatewayApiKey ?? ("apiKey" in input ? input.apiKey : undefined), "apiKey")
-    .orElse(Auth.config(authEnvVars[0]))
-    .orElse(Auth.config(authEnvVars[1]))
-    .bearer()
-}
-
-const headers = (input: LanguageModelOptions) => ({
-  ...(input.gatewayId === undefined ? {} : { "cf-aig-gateway-id": input.gatewayId.trim() || "default" }),
-  ...(input.metadata === undefined
-    ? {}
-    : { "cf-aig-metadata": Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(input.metadata) }),
-  ...(input.cacheTtl === undefined ? {} : { "cf-aig-cache-ttl": String(input.cacheTtl) }),
-  ...(input.cacheKey === undefined ? {} : { "cf-aig-cache-key": input.cacheKey }),
-  ...(input.skipCache === undefined ? {} : { "cf-aig-skip-cache": String(input.skipCache) }),
-  ...(input.collectLog === undefined ? {} : { "cf-aig-collect-log": String(input.collectLog) }),
-  ...input.headers,
-})
-
-const modelID = (input: string | ModelID) => {
-  const value = String(input)
-  if (value.startsWith("workers-ai/")) return value.slice("workers-ai/".length)
-  if (value.startsWith("anthropic/")) return `anthropic/${value.slice("anthropic/".length).replaceAll(".", "-")}`
-  return value
-}
-
-export const configure = (input: LanguageModelOptions) => {
-  const defaults = {
-    endpoint: { baseURL: baseURL(input) },
-    auth: auth(input),
-    headers: headers(input),
-    http: input.http,
-    providerOptions: input.providerOptions,
-  }
-  const responses = responsesRoute.with(defaults)
-  const messages = messagesRoute.with(defaults)
-  const chat = route.with(defaults)
-  return {
-    id,
-    model: (input: string | ModelID) => {
-      const wire = modelID(input)
-      if (String(input).startsWith("openai/")) return responses.model<OpenAIProviderOptionsInput>({ id: wire })
-      if (String(input).startsWith("anthropic/")) return messages.model<OpenAIProviderOptionsInput>({ id: wire })
-      return chat.model<OpenAIProviderOptionsInput>({ id: wire })
+  const gatewayHeader = { "cf-aig-gateway-id": gateway }
+  return Provider.make({
+    id: ID,
+    baseURL: CloudflareShared.baseURL(location, ID, "CloudflareAIGateway"),
+    auth: Provider.apiKey(CloudflareShared.gatewayAuthEnvVars),
+    apis: {
+      language: [
+        OpenAIChat.api.with<OpenAINativeOptionsInput>({ options: { http: { headers: gatewayHeader } } }),
+        OpenAIResponses.api
+          .with<OpenAINativeOptionsInput>({ options: statelessResponses })
+          .with(
+            native
+              ? { baseURL: passthrough("openai"), ...gatewayAuth }
+              : { options: { http: { headers: gatewayHeader } } },
+          ),
+        AnthropicMessages.api.with<OpenAINativeOptionsInput>(
+          native
+            ? { baseURL: passthrough("anthropic/v1"), ...gatewayAuth }
+            : { options: { http: { headers: gatewayHeader } } },
+        ),
+      ],
+      decision: CloudflareRunDecisions.api.with({
+        baseURL: CloudflareShared.runBaseURL(location, ID, "CloudflareAIGateway"),
+        headers: gatewayHeader,
+      }),
     },
-    configure,
-  }
+  })({
+    ...settings,
+    apiKey: key,
+    headers: {
+      ...(metadata === undefined ? {} : { "cf-aig-metadata": encodeJson(metadata) }),
+      ...(cacheTtl === undefined ? {} : { "cf-aig-cache-ttl": String(cacheTtl) }),
+      ...(cacheKey === undefined ? {} : { "cf-aig-cache-key": cacheKey }),
+      ...(skipCache === undefined ? {} : { "cf-aig-skip-cache": String(skipCache) }),
+      ...(collectLog === undefined ? {} : { "cf-aig-collect-log": String(collectLog) }),
+      ...headers,
+    },
+  })
 }
 
-export const provider = { id, configure }
+export type Settings = Provider.SettingsOf<typeof cloudflareAIGateway>
 
-export const model: ProviderPackage.Definition<Settings, OpenAIProviderOptionsInput>["model"] = (
-  modelID,
-  {
-    accountId,
-    apiKey,
-    baseURL: configuredBaseURL,
-    body,
-    cacheKey,
-    cacheTtl,
-    collectLog,
-    gatewayApiKey,
-    gatewayId,
-    headers,
-    metadata,
-    skipCache,
-    ...providerOptions
-  },
-) => {
-  const connection = configuredBaseURL === undefined ? { accountId: accountId ?? "" } : { baseURL: configuredBaseURL }
-  return configure({
-    ...connection,
-    apiKey,
-    cacheKey,
-    cacheTtl,
-    collectLog,
-    gatewayApiKey,
-    gatewayId,
-    headers: headers === undefined ? undefined : { ...headers },
-    http: body === undefined ? undefined : { body: { ...body } },
-    metadata,
-    providerOptions,
-    skipCache,
-  }).model(modelID)
+/**
+ * Gateway model IDs name the upstream: `openai/` models use Responses and `anthropic/` models Messages, under the
+ * upstream's own model ID on the native endpoints; every other model uses chat.
+ */
+export const model: ProviderPackage.Model<Settings, OpenAINativeOptionsInput> = (modelID, settings) => {
+  const provider = cloudflareAIGateway(settings)
+  const native = settings.baseURL === undefined
+  if (modelID.startsWith("openai/"))
+    return provider.model(native ? modelID.replace(/^openai\//, "") : modelID, { api: "responses" })
+  if (modelID.startsWith("anthropic/"))
+    return provider.model(native ? modelID.replace(/^anthropic\//, "").replaceAll(".", "-") : modelID, {
+      api: "messages",
+    })
+  return provider.model(modelID.replace(/^workers-ai\//, ""), { api: "chat-completions" })
 }
 
 export * as CloudflareAIGateway from "./cloudflare-ai-gateway.js"

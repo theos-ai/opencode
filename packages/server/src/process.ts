@@ -1,20 +1,29 @@
 export * as ServerProcess from "./process"
 
 import { NodeHttpServer } from "@effect/platform-node"
+import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
 import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { Automation } from "@opencode/core/automation"
+import { SessionSearchBuild } from "@opencode/core/session/search-build"
 import { InstallationEvent } from "@opencode/schema/installation-event"
 import { hasPtyConnectTicketURL } from "@opencode/protocol/groups/pty"
 import { hasPersistentPtyConnectTicketURL } from "@opencode/protocol/groups/persistent-pty"
+import { hasBrowserTunnelUpgrade } from "@opencode/protocol/groups/experimental/browser-tunnel"
+import { hasMcpClientTicketURL } from "@opencode/protocol/groups/mcp"
+import { hasMachineFileTicketURL, isMachineLinkUpgrade } from "@opencode/protocol/groups/machine"
 import { isPairingConnectURL } from "@opencode/protocol/groups/server"
 import { Global } from "@opencode/util/global"
 import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
-import { HttpMiddleware, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { HttpMiddleware, HttpRouter, HttpServerRequest, HttpServerResponse, UrlParams } from "effect/http"
+import { NetAddress } from "effect/net"
 import { createServer } from "node:http"
 import { ServerAuth } from "./auth"
 import { isAllowedCorsOrigin } from "./cors"
+import { machinesEnabled } from "./handlers/machine"
 import { authorizedRequest, unauthorizedResponse } from "./middleware/authorization"
-import { withoutParentSpan } from "./request-tracing"
+import { REDACTED_URL_PARAMS, withoutParentSpan } from "./request-tracing"
+import { RequestSite } from "./request-site"
 import { createRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
@@ -22,7 +31,7 @@ import type { ServerOptions } from "./options"
 
 export interface Lifecycle<E = never, R = never> {
   readonly onListen: (
-    address: HttpServer.Address,
+    address: NetAddress.SocketAddress,
     shutdown: Effect.Effect<void>,
   ) => Effect.Effect<Effect.Effect<void>, E, R>
 }
@@ -47,6 +56,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   options: ServerOptions,
   lifecycle?: Lifecycle<E, R>,
   transform?: Transform,
+  remoteURLs?: () => ReadonlyArray<string>,
 ) {
   const password = options.password
   if (!password) return yield* Effect.fail(new Error("Missing server password"))
@@ -55,16 +65,27 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const shutdown = yield* Latch.make()
   const status = yield* Status.make()
   const bound = yield* listen({ hostname, port })
-  const urls = () => {
+  const localURLs = () => {
     const address = bound.server.address()
     if (address === null || typeof address === "string") return []
     const host = address.family === "IPv6" ? `[${address.address}]` : address.address
     return ServerInfo.connectionURLs(`http://${host}:${address.port}`, hostname)
   }
+  const urls = () => [...localURLs(), ...(remoteURLs?.() ?? [])]
   const application = yield* Ref.make(Option.none<App>())
-  const app = dispatch(password, status, application, options.app?.version ?? "unknown", urls, Global.Path.tmp)
+  // Off until the routes are up, which is when the flag can be read.
+  const machinesFlag = yield* Ref.make(Effect.succeed(false))
+  const app = dispatch(
+    password,
+    status,
+    application,
+    machinesFlag,
+    options.app?.version ?? "unknown",
+    urls,
+    Global.Path.tmp,
+  )
   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.
-  const handler = transform ? transform(app) : app
+  const handler = (transform ? transform(app) : app).pipe(RequestSite.middleware(options))
   yield* bound.http
     .serve(
       silentWithoutPassword()
@@ -75,7 +96,11 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
           ),
       errorResponseLogger,
     )
-    .pipe(Effect.provide(NodeHttpServer.layerHttpServices), withoutParentSpan)
+    .pipe(
+      Effect.provide(NodeHttpServer.layerHttpServices),
+      Effect.provideService(UrlParams.CurrentRedactedNames, REDACTED_URL_PARAMS),
+      withoutParentSpan,
+    )
   if (lifecycle)
     yield* lifecycle.onListen(bound.http.address, shutdown.open.pipe(Effect.asVoid)).pipe(
       Effect.flatMap((cleanup) =>
@@ -93,6 +118,8 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     ),
   )
 
+  // Built without the startup span: route handlers and background fibers capture this context, and would
+  // otherwise nest every request and session turn for the life of the process under one trace.
   const boot = Effect.gen(function* () {
     const context = yield* Layer.buildWithScope(
       createRoutes(
@@ -109,6 +136,17 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
         Effect.provideService(Scope.Scope, applicationScope),
       )
     }
+    // Automations run from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
+    yield* Effect.forkIn(Context.get(context, Automation.Service).run, applicationScope)
+    // Likewise the one-time session search build, once a location has sqlite_fts on.
+    yield* Effect.forkIn(Context.get(context, SessionSearchBuild.Service).run, applicationScope)
+    const boundAddress = bound.server.address()
+    if (boundAddress && typeof boundAddress !== "string") {
+      const gateway = Context.get(context, BrowserTunnelGateway.Service)
+      yield* gateway.addReservedLocalPort(boundAddress.port)
+      yield* Scope.addFinalizer(applicationScope, gateway.removeReservedLocalPort(boundAddress.port))
+    }
+    yield* Ref.set(machinesFlag, yield* machinesEnabled.pipe(Effect.provide(context)))
     yield* Ref.set(application, Option.some(Context.get(context, HttpRouter.HttpRouter).asHttpEffect()))
     yield* status.ready
     const bus = Context.get(context, Bus.Service)
@@ -120,6 +158,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       updated: (version: string) => bus.publish(InstallationEvent.Updated, { version }).pipe(Effect.asVoid),
     }
   }).pipe(
+    withoutParentSpan,
     Effect.catchCause((cause) => {
       if (!lifecycle || Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
       return status.fail.pipe(
@@ -172,9 +211,9 @@ function addressInUse(error: unknown) {
 
 // A server that shares its loopback with processes it does not trust (OPENCODE_SERVER_SILENT=1) says
 // nothing to a request that does not carry the password: a bare 404 on every path and method, before
-// the web shell, the CORS preflight answers, pairing links and PTY tickets, none of which such a
-// deployment uses. Without this a neighbour could tell what listens on the port from the 401 body
-// and realm, the origins CORS allows, or the pairing errors.
+// the web shell, the CORS preflight answers, the cross-site refusal, pairing links and PTY tickets,
+// none of which such a deployment uses. Without this a neighbour could tell what listens on the port
+// from the 401 body and realm, the origins CORS allows, or the pairing errors.
 function silentWithoutPassword() {
   return process.env.OPENCODE_SERVER_SILENT === "1"
 }
@@ -192,6 +231,7 @@ function dispatch(
   password: string,
   status: Status.Interface,
   application: Ref.Ref<Option.Option<App>>,
+  machinesFlag: Ref.Ref<Effect.Effect<boolean>>,
   version: string,
   urls: () => ReadonlyArray<string>,
   tmp: string,
@@ -199,23 +239,46 @@ function dispatch(
   const auth = ServerAuth.Config.of({ password: Option.some(password), username: "opencode" })
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
-    const url = new URL(request.url, "http://localhost")
+    const url = rawRequestURL(request.url)
     const state = yield* status.current
     const app = yield* Ref.get(application)
+    const machines = yield* Ref.get(machinesFlag)
     const ready = state.type === "ready" && Option.isSome(app)
-    if (request.method === "GET" && url.pathname === "/api/info" && !ready) {
+    if (request.method === "GET" && url?.pathname === "/api/info" && !ready) {
       if (!(yield* authorizedRequest(request, auth))) return unauthorizedResponse(request)
       return yield* infoResponse(status, version, urls, tmp)
     }
+    const ticket =
+      url !== undefined &&
+      ((request.method === "GET" &&
+        (hasPtyConnectTicketURL(url) ||
+          hasPersistentPtyConnectTicketURL(url) ||
+          hasMcpClientTicketURL(url))) ||
+        ((request.method === "GET" || request.method === "HEAD") && hasMachineFileTicketURL(url)))
     if (
-      !isPairingConnectURL(url) &&
-      (!ready || (!hasPtyConnectTicketURL(url) && !hasPersistentPtyConnectTicketURL(url))) &&
+      !(url !== undefined && isPairingConnectURL(url)) &&
+      (!ready ||
+        (!ticket &&
+          !hasBrowserTunnelUpgrade(request) &&
+          // With machines off the link's path is an unknown route, and gets this 401 like one.
+          !(isMachineLinkUpgrade(request) && (yield* machines)))) &&
       !(yield* authorizedRequest(request, auth))
     )
       return unauthorizedResponse(request)
     if (ready) return yield* app.value
     return unavailable(state)
   })
+}
+
+// Pre-router URL parsing must not normalize `..` or `//host`, nor allow `;` / `#` in the path portion before `?`,
+// where FindMyWay splits query parameters differently from WHATWG URL.
+function rawRequestURL(raw: string) {
+  if (!raw.startsWith("/") || raw.startsWith("//")) return undefined
+  const query = raw.indexOf("?")
+  const pathname = query === -1 ? raw : raw.slice(0, query)
+  if (/[;#\\]/.test(pathname) || pathname.split("/").some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment)))
+    return undefined
+  return URL.parse(raw, "http://localhost") ?? undefined
 }
 
 const infoResponse = Effect.fnUntraced(function* (

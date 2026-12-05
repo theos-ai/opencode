@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect } from "bun:test"
 import { Effect } from "effect"
-import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { it } from "../../core/test/lib/effect"
 import { ServerProcess } from "../src/process"
 
@@ -46,6 +46,8 @@ it.live("says nothing to a request without the password when it shares its loopb
       ["/openapi.json", {}],
       ["/auth/connect/unknown", { headers: { accept: "text/html" } }],
       ["/anything/else", { method: "DELETE" }],
+      // The cross-site refusal (a 403 with a body) would also say what listens here.
+      ["/api/info", { headers: { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate" } }],
       [
         "/api/info",
         {

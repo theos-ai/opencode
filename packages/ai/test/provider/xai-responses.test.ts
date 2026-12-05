@@ -1,38 +1,40 @@
 import { describe, expect } from "bun:test"
 import { Effect, Layer, Stream } from "effect"
-import { LLM, LLMEvent, Message } from "../../src/index.js"
-import { XAI } from "../../src/providers.js"
+import { AI, ai, StreamEvent, Message } from "../../src/effect.js"
+import { XAI } from "../../src/providers/xai.js"
 import { OpenResponses } from "../../src/protocols/open-responses.js"
 import { OpenAIResponses } from "../../src/protocols/openai-responses.js"
 import * as ProviderShared from "../../src/protocols/shared.js"
 import { XAIResponses } from "../../src/protocols/xai-responses.js"
+import { RequestExecutor } from "../../src/route/executor.js"
 import {
-  LLMClient,
-  RequestExecutor,
   WebSocketTransport,
   type ChannelCheckpoint,
   type WebSocketChannelDriver,
-} from "../../src/route.js"
+} from "../../src/route/transport/index.js"
 import { compileRequest } from "../../src/route/client.js"
 import { it } from "../lib/effect.js"
 import { fixedResponse } from "../lib/http.js"
 import { sseEvents } from "../lib/sse.js"
+import { generateResponse } from "../lib/response.js"
 
-const model = XAI.configure({ apiKey: "test", baseURL: "https://api.x.ai/v1" }).responses("grok-4.6")
+const model = XAI.xai({ apiKey: "test", baseURL: "https://api.x.ai/v1" }).model("grok-4.6")
 
 /** Runs a request through the WebSocket transport and hands back its channel driver; the HTTP fallback answers. */
-const channelDriver = (request: ReturnType<typeof LLM.request>) =>
+const channelDriver = (request: ReturnType<typeof ai.request>) =>
   Effect.gen(function* () {
     let driver: WebSocketChannelDriver | undefined
-    yield* LLMClient.generate(request, {
-      webSocket: {
-        execute: (exchange) =>
-          Effect.sync(() => {
-            driver = exchange.driver
-            return { frames: exchange.fallback(), complete: Effect.void }
-          }),
-      },
-    }).pipe(Effect.provide(fixedResponse(sseEvents({ type: "response.completed", response: { id: "http" } }))))
+    yield* ai
+      .generate(request, {
+        webSocket: {
+          execute: (exchange) =>
+            Effect.sync(() => {
+              driver = exchange.driver
+              return { frames: exchange.fallback(), complete: Effect.void }
+            }),
+        },
+      })
+      .pipe(Effect.provide(fixedResponse(sseEvents({ type: "response.completed", response: { id: "http" } }))))
     if (!driver) throw new Error("Expected a WebSocket channel driver")
     return driver
   })
@@ -55,8 +57,10 @@ describe("xAI Responses route", () => {
       expect(XAIResponses.protocol.body).not.toBe(OpenResponses.protocol.body)
       expect(XAIResponses.protocol.body).not.toBe(OpenAIResponses.protocol.body)
 
-      const prepared = yield* compileRequest(LLM.request({ model, prompt: "Hello" }))
+      const prepared = yield* compileRequest(ai.request({ model, prompt: "Hello" }))
+      expect(prepared.api).toBe("responses")
       expect(prepared.protocol).toBe("xai-responses")
+      expect(prepared.model.api.metadataKey).toBe("xai")
       expect(prepared.body.store).toBe(false)
       expect(prepared.body.include).toEqual(["reasoning.encrypted_content"])
     }),
@@ -64,16 +68,42 @@ describe("xAI Responses route", () => {
 
   it.effect("allows callers to opt out of encrypted reasoning", () =>
     Effect.gen(function* () {
-      const prepared = yield* compileRequest(LLM.request({ model, prompt: "Hello", providerOptions: { include: [] } }))
+      const prepared = yield* compileRequest(ai.request({ model, prompt: "Hello", native: { include: [] } }))
 
       expect(prepared.body.store).toBe(false)
       expect(prepared.body.include).toBeUndefined()
     }),
   )
 
+  it.effect("sends top_k and omits unsupported penalties", () =>
+    Effect.gen(function* () {
+      const prepared = yield* compileRequest(
+        ai.request({
+          model,
+          prompt: "Hello",
+          topK: 20,
+          presencePenalty: 0.5,
+          frequencyPenalty: 0.5,
+        }),
+      )
+
+      expect(prepared.body.top_k).toBe(20)
+      expect(prepared.body.presence_penalty).toBeUndefined()
+      expect(prepared.body.frequency_penalty).toBeUndefined()
+    }),
+  )
+
+  it.effect("sends min_p from provider options", () =>
+    Effect.gen(function* () {
+      const prepared = yield* compileRequest(ai.request({ model, prompt: "Hello", native: { minP: 0.1 } }))
+
+      expect(prepared.body.min_p).toBe(0.1)
+    }),
+  )
+
   it.effect("parses xAI reasoning summaries", () =>
     Effect.gen(function* () {
-      const response = yield* LLMClient.generate(LLM.request({ model, prompt: "Think" })).pipe(
+      const response = yield* generateResponse(ai.request({ model, prompt: "Think" })).pipe(
         Effect.provide(
           fixedResponse(
             sseEvents(
@@ -108,7 +138,7 @@ describe("xAI Responses route", () => {
 
   it.effect("routes xAI reasoning summaries by output index", () =>
     Effect.gen(function* () {
-      const response = yield* LLMClient.generate(LLM.request({ model, prompt: "Think" })).pipe(
+      const response = yield* generateResponse(ai.request({ model, prompt: "Think" })).pipe(
         Effect.provide(
           fixedResponse(
             sseEvents(
@@ -146,7 +176,7 @@ describe("xAI Responses route", () => {
     Effect.gen(function* () {
       const item = { type: "x_search_call", id: "x_search_1", status: "completed", action: { query: "news" } }
       const prepared = yield* compileRequest(
-        LLM.request({
+        ai.request({
           model,
           messages: [
             Message.assistant([
@@ -175,7 +205,7 @@ describe("xAI Responses route", () => {
         { type: "computer_call", id: "computer_1", status: "completed" },
       ]
       const prepared = yield* compileRequest(
-        LLM.request({
+        ai.request({
           model,
           messages: items.map((item) =>
             Message.assistant({
@@ -212,19 +242,21 @@ describe("xAI Responses route", () => {
         open: () =>
           Effect.succeed({ sendText: () => Effect.void, messages: Stream.make(envelope), close: Effect.void }),
       })
-      const error = yield* LLMClient.generate(LLM.request({ model, prompt: "Hello" }), { webSocket }).pipe(
-        Effect.provide(
-          LLMClient.layer.pipe(
-            Layer.provide(
-              Layer.succeed(
-                RequestExecutor.Service,
-                RequestExecutor.Service.of({ execute: () => Effect.die("unexpected HTTP request") }),
+      const error = yield* ai
+        .generate(ai.request({ model, prompt: "Hello" }), { webSocket })
+        .pipe(
+          Effect.provide(
+            AI.layer.pipe(
+              Layer.provide(
+                Layer.succeed(
+                  RequestExecutor.Service,
+                  RequestExecutor.Service.of({ execute: () => Effect.die("unexpected HTTP request") }),
+                ),
               ),
             ),
           ),
-        ),
-        Effect.flip,
-      )
+          Effect.flip,
+        )
 
       expect(error.reason._tag).toBe("ProviderInternal")
       expect(error.message).toContain("Argument not supported: instructions and previous_response_id together")
@@ -235,11 +267,11 @@ describe("xAI Responses route", () => {
   it.effect("continues stored responses without instructions and sends unstored steps in full", () =>
     Effect.gen(function* () {
       const step = (store: boolean, ...prompts: string[]) =>
-        LLM.request({
+        ai.request({
           model,
           system: "You are terse.",
           messages: prompts.map((prompt) => Message.user(prompt)),
-          providerOptions: { store },
+          native: { store },
         })
       const send = (store: boolean, checkpoint: ChannelCheckpoint) =>
         channelDriver(step(store, "First", "Second")).pipe(Effect.flatMap((driver) => driver.create(checkpoint)))
@@ -259,9 +291,9 @@ describe("xAI Responses route", () => {
       const unstored = yield* send(false, yield* completed(yield* channelDriver(step(false, "First")), "resp_1"))
       expect(unstored.mode).toBe("full")
       expect(JSON.parse(unstored.message)).toMatchObject({
-        instructions: "You are terse.",
         store: false,
         input: [
+          { type: "message", role: "developer", content: "You are terse." },
           { type: "message", role: "user", content: [{ type: "input_text", text: "First" }] },
           { type: "message", role: "user", content: [{ type: "input_text", text: "Second" }] },
         ],
@@ -273,7 +305,7 @@ describe("xAI Responses route", () => {
   it.effect("parses xAI hosted tool items", () =>
     Effect.gen(function* () {
       const item = { type: "x_search_call", id: "x_search_1", status: "completed", action: { query: "news" } }
-      const response = yield* LLMClient.generate(LLM.request({ model, prompt: "Search X" })).pipe(
+      const response = yield* generateResponse(ai.request({ model, prompt: "Search X" })).pipe(
         Effect.provide(
           fixedResponse(
             sseEvents(
@@ -284,17 +316,31 @@ describe("xAI Responses route", () => {
         ),
       )
 
-      expect(response.events.find(LLMEvent.is.toolCall)).toMatchObject({
+      expect(response.events.find((event) => event.type === "tool-call")).toMatchObject({
         id: "x_search_1",
         name: "x_search",
         input: { query: "news" },
         providerExecuted: true,
         providerMetadata: { xai: { itemId: "x_search_1" } },
       })
-      expect(response.events.find(LLMEvent.is.toolResult)).toMatchObject({
+      expect(response.events.find((event) => event.type === "tool-result")).toMatchObject({
         result: { type: "json", value: item },
         providerMetadata: { xai: { itemId: "x_search_1" } },
       })
     }),
   )
 })
+
+it.effect("names the xAI Chat route separately from its OpenAI Chat protocol", () =>
+  Effect.gen(function* () {
+    const prepared = yield* compileRequest(
+      ai.request({
+        model: XAI.xai({ apiKey: "test" }).model("grok-4.6", { api: "chat-completions" }),
+        prompt: "Hello",
+      }),
+    )
+    expect(prepared.api).toBe("chat-completions")
+    expect(prepared.protocol).toBe("openai-chat")
+    expect(prepared.model.api.metadataKey).toBe("xai")
+  }),
+)

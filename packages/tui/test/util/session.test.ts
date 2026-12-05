@@ -1,16 +1,6 @@
+import type { JobInfo, SessionMessageInfo } from "@opencode/client"
 import { describe, expect, test } from "bun:test"
-import type { SessionMessageInfo } from "@opencode/client"
-import { lastAssistantWithUsage, sessionFamily } from "../../src/util/session"
-
-const assistant = (id: string, input: number): SessionMessageInfo => ({
-  id,
-  type: "assistant",
-  agent: "build",
-  model: { id: "model", providerID: "provider" },
-  content: [],
-  tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-  time: { created: 0 },
-})
+import { sessionFamily, ownedJobs, scriptLabel } from "../../src/util/session"
 
 describe("util.session", () => {
   test("flattens nested subagents from any session in the family", () => {
@@ -33,31 +23,48 @@ describe("util.session", () => {
       { session: sessions[6], prefix: "└─ " },
     ])
   })
+})
 
-  test("tracks usage across undo and redo boundaries", () => {
-    const messages = [assistant("msg_z", 10), assistant("msg_a", 30)]
+test("ownedJobs follows a subagent job to its child when the child's parent is not loaded", () => {
+  const parents: Record<string, string> = { child: "session" }
+  const jobs: JobInfo[] = [
+    { kind: "codemode", id: "cm_grandchild", sessionID: "grandchild", status: "running", time: { started: 1 } },
+    {
+      kind: "subagent",
+      id: "sub_nested",
+      sessionID: "child",
+      childSessionID: "grandchild",
+      agent: "general",
+      description: "Nested",
+      status: "running",
+      time: { started: 1 },
+    },
+  ]
+  expect(ownedJobs(jobs, "child", (id) => parents[id]).map((job) => job.id)).toEqual(["sub_nested"])
+  expect(ownedJobs(jobs, "session", (id) => parents[id]).map((job) => job.id)).toEqual(["sub_nested"])
+  expect(ownedJobs(jobs, "grandchild", (id) => parents[id]).map((job) => job.id)).toEqual([
+    "cm_grandchild",
+    "sub_nested",
+  ])
+})
 
-    expect(lastAssistantWithUsage(messages)?.tokens.input).toBe(30)
-    expect(lastAssistantWithUsage(messages, "msg_a")?.tokens.input).toBe(10)
-    expect(lastAssistantWithUsage(messages, "msg_missing")).toBeUndefined()
-    expect(lastAssistantWithUsage(messages)?.tokens.input).toBe(30)
-  })
-
-  test("resets usage at completed compaction until the next assistant reports it", () => {
-    const compaction: SessionMessageInfo = {
-      id: "msg_compaction",
-      type: "compaction",
-      status: "completed",
-      reason: "manual",
-      summary: "Current state",
-      recent: "",
-      time: { created: 0 },
-    }
-    const messages = [assistant("msg_before", 30), compaction]
-
-    expect(lastAssistantWithUsage(messages)).toBeUndefined()
-
-    messages.push(assistant("msg_after", 5))
-    expect(lastAssistantWithUsage(messages)?.tokens.input).toBe(5)
-  })
+test("scriptLabel names a script by its first line of code, then its title", () => {
+  const job: JobInfo = { kind: "codemode", id: "cm_1", sessionID: "session", status: "running", time: { started: 1 } }
+  const messages = [
+    {
+      id: "msg",
+      type: "assistant",
+      content: [
+        {
+          type: "tool",
+          id: "part",
+          name: "execute",
+          state: { status: "completed", input: { code: "\n  // Build both\nawait 1" }, metadata: { jobID: "cm_1" } },
+        },
+      ],
+    },
+  ] as unknown as SessionMessageInfo[]
+  expect(scriptLabel(messages, job)).toBe("// Build both")
+  expect(scriptLabel([], { ...job, title: "Build" })).toBe("Build")
+  expect(scriptLabel([], job)).toBe("Script")
 })

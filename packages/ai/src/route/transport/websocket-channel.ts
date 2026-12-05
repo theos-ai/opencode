@@ -1,5 +1,5 @@
 import type { Effect, Scope, Stream } from "effect"
-import type { Headers } from "effect/unstable/http"
+import type { Headers } from "effect/http"
 import type { AIError, HttpContext } from "../../schema/index.js"
 
 export interface WebSocketChannelExecutor {
@@ -16,7 +16,6 @@ export interface WebSocketChannelExecution {
 }
 
 export interface WebSocketChannelExchange {
-  readonly id: string
   readonly connect: {
     readonly url: string
     readonly headers: Headers.Headers

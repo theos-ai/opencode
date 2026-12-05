@@ -1,17 +1,44 @@
 import { Effect, Schema, type Stream } from "effect"
-import type { Media } from "../../media.js"
+import type { Tool } from "@opencode/schema/tool"
+import { Media } from "../../media.js"
 import { Framing } from "../../route/framing.js"
 import type { MediaProtocol } from "../../route/media-protocol.js"
-import { AIError, ContentPolicyError, ProviderID, type MediaUsage, type ProviderMetadata } from "../../schema/index.js"
-import { ProviderShared } from "../shared.js"
+import { AIError, ContentPolicyError, ProviderID, Usage, type ProviderMetadata } from "../../schema/index.js"
+import { knownString, lenient, ProviderShared } from "../shared.js"
 import { MediaInput } from "./media-input.js"
 
 const PROVIDER = ProviderID.make("google")
+
+export const SafetySetting = Schema.Struct({
+  category: knownString<
+    | "HARM_CATEGORY_UNSPECIFIED"
+    | "HARM_CATEGORY_HATE_SPEECH"
+    | "HARM_CATEGORY_DANGEROUS_CONTENT"
+    | "HARM_CATEGORY_HARASSMENT"
+    | "HARM_CATEGORY_SEXUALLY_EXPLICIT"
+    | "HARM_CATEGORY_CIVIC_INTEGRITY"
+  >(),
+  threshold: knownString<
+    | "HARM_BLOCK_THRESHOLD_UNSPECIFIED"
+    | "BLOCK_LOW_AND_ABOVE"
+    | "BLOCK_MEDIUM_AND_ABOVE"
+    | "BLOCK_ONLY_HIGH"
+    | "BLOCK_NONE"
+    | "OFF"
+  >(),
+})
+
+/** Gemini's per-modality token counts (`promptTokensDetails`, `candidatesTokensDetails`); malformed ones decode as absent. */
+export const ModalityTokenCounts = lenient(
+  Schema.Array(Schema.Struct({ modality: Schema.String, tokenCount: Schema.optional(Schema.Number) })),
+)
 
 const UsageMetadata = Schema.Struct({
   promptTokenCount: Schema.optional(Schema.Number),
   candidatesTokenCount: Schema.optional(Schema.Number),
   totalTokenCount: Schema.optional(Schema.Number),
+  promptTokensDetails: ModalityTokenCounts,
+  candidatesTokensDetails: ModalityTokenCounts,
 })
 type UsageMetadata = Schema.Schema.Type<typeof UsageMetadata>
 
@@ -72,16 +99,58 @@ export const blocked = (name: string, chunk: Chunk, frame: string) => {
   })
 }
 
-export const usage = (usage: UsageMetadata | undefined): MediaUsage | undefined =>
+const CONTENT_FILTER_REASONS = new Set([
+  "IMAGE_SAFETY",
+  "RECITATION",
+  "SAFETY",
+  "BLOCKLIST",
+  "PROHIBITED_CONTENT",
+  "SPII",
+  "MODEL_ARMOR",
+  "IMAGE_PROHIBITED_CONTENT",
+  "IMAGE_RECITATION",
+  "LANGUAGE",
+])
+
+/** Finish reasons for which Gemini stops output on safety or policy grounds. */
+export const contentFiltered = (finishReason: string | undefined) =>
+  finishReason !== undefined && CONTENT_FILTER_REASONS.has(finishReason)
+
+/** Callers check that the response produced no output: a policy stop after output is a partial result instead. */
+export const withheld = (name: string, chunk: Chunk, frame: string) => {
+  const finishReason = chunk.candidates?.[0]?.finishReason
+  if (!contentFiltered(finishReason)) return undefined
+  return new AIError({
+    reason: new ContentPolicyError({ message: `${name} withheld its output (${finishReason})`, body: frame }),
+  })
+}
+
+export const usage = (usage: UsageMetadata | undefined) =>
   usage === undefined
     ? undefined
-    : {
-        type: "tokens",
-        input: usage.promptTokenCount,
-        output: usage.candidatesTokenCount,
-        total: ProviderShared.totalTokens(usage.promptTokenCount, usage.candidatesTokenCount, usage.totalTokenCount),
-        details: { google: usage },
-      }
+    : new Usage({
+        inputTokens: usage.promptTokenCount,
+        outputTokens: usage.candidatesTokenCount,
+        totalTokens: ProviderShared.totalTokens(
+          usage.promptTokenCount,
+          usage.candidatesTokenCount,
+          usage.totalTokenCount,
+        ),
+        ...modalityUsage(usage.promptTokensDetails, usage.candidatesTokensDetails),
+        providerMetadata: { google: usage },
+      })
+
+type ModalityTokenCount = { readonly modality: string; readonly tokenCount?: number }
+
+/** Image, audio and video token meters from Gemini's per-modality prompt and candidate counts. */
+export const modalityUsage = (
+  prompt: ReadonlyArray<ModalityTokenCount> | undefined,
+  candidates: ReadonlyArray<ModalityTokenCount> | undefined,
+) =>
+  ProviderShared.modalityUsage(
+    prompt?.map((item) => ({ modality: item.modality, tokens: item.tokenCount })),
+    candidates?.map((item) => ({ modality: item.modality, tokens: item.tokenCount })),
+  )
 
 export const providerMetadata = (state: Metadata): ProviderMetadata => ({
   google: { finishReason: state.finishReason, modelVersion: state.modelVersion, responseId: state.responseId },
@@ -94,7 +163,11 @@ export const path = (model: string, mode: MediaProtocol.Mode) =>
 export const frames = (bytes: Stream.Stream<Uint8Array, AIError>, mode: MediaProtocol.Mode) =>
   mode === "stream" ? Framing.sse.frame(bytes) : Framing.document.frame(bytes)
 
-// Gemini does not fetch public URLs; inline payloads and Gemini Files references are the accepted inputs.
+export const toolMedia = (item: Tool.FileContent) =>
+  item.mime.startsWith("video/") && item.uri.startsWith("gs://")
+    ? Media.ref(PROVIDER, item.uri, item.mime)
+    : ProviderShared.toolFileMedia(item).media
+
 export const mediaPart = (
   route: string,
   asset: Media.Asset,
@@ -103,7 +176,10 @@ export const mediaPart = (
   | { readonly inlineData: { readonly mimeType: string; readonly data: string } },
   AIError
 > => {
-  const fileUri = MediaInput.refID(asset, PROVIDER)
+  const fileUri =
+    asset.kind === "video" && asset.source.type === "url" && /^https?:\/\//i.test(asset.source.url)
+      ? asset.source.url
+      : MediaInput.refID(asset, PROVIDER)
   if (fileUri !== undefined) return Effect.succeed({ fileData: { mimeType: asset.mediaType, fileUri } })
   return ProviderShared.requireInlineMedia(route, asset).pipe(
     Effect.map((media) => ({ inlineData: { mimeType: media.mime, data: media.base64 } })),

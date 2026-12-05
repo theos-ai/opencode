@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test"
-import { LanguageModel } from "@opencode/ai"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { LanguageModel } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
 import { Effect, Fiber, Layer, Ref, Stream } from "effect"
 import { Integration } from "@opencode/core/integration"
 import { Credential } from "@opencode/core/credential"
+import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
@@ -11,7 +12,13 @@ import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { Provider } from "@opencode/core/provider"
+import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
+import { SessionTable } from "@opencode/core/session/sql"
+import { Project } from "@opencode/schema/project"
+import { Session } from "@opencode/schema/session"
+import { Money } from "@opencode/schema/money"
+import { withEnv } from "./fixture/env"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 
@@ -25,7 +32,7 @@ const locationLayer = Layer.succeed(
   Location.Service.of(location({ directory: AbsolutePath.make("test") })),
 )
 const modelLayer = AppNodeBuilder.build(
-  LayerNode.group([Provider.node, Model.node, Bus.node, Credential.node, Integration.node]),
+  LayerNode.group([Provider.node, Model.node, Bus.node, Credential.node, Integration.node, Database.node]),
   [Location.node.replace(locationLayer)],
 )
 const it = testEffect(modelLayer)
@@ -59,7 +66,13 @@ describe("Provider and Model", () => {
               : undefined,
             {
               loadAISDK: () =>
-                Effect.succeed(LanguageModel.make({ id: modelID, provider: providerID, route: OpenAIChat.route })),
+                Effect.succeed(
+                  LanguageModel.make({
+                    id: modelID,
+                    provider: providerID,
+                    api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                  }),
+                ),
             },
           )
 
@@ -201,8 +214,7 @@ describe("Provider and Model", () => {
       yield* settle(
         Ref.get(log).pipe(
           Effect.map(
-            (types) =>
-              types.lastIndexOf(Model.Event.Updated.type) > types.lastIndexOf(Credential.Event.Updated.type),
+            (types) => types.lastIndexOf(Model.Event.Updated.type) > types.lastIndexOf(Credential.Event.Updated.type),
           ),
         ),
       )
@@ -359,51 +371,22 @@ describe("Provider and Model", () => {
   })
 
   it.effect("projects environment connections without a catalog plugin", () =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const previous = process.env.CATALOG_TEST_API_KEY
-        process.env.CATALOG_TEST_API_KEY = "secret"
-        return previous
+    withEnv({ CATALOG_TEST_API_KEY: "secret" }, () =>
+      Effect.gen(function* () {
+        const providers = yield* Provider.Service
+        const integrations = yield* Integration.Service
+        const providerID = Provider.ID.make("test")
+        yield* integrations.transform((editor) =>
+          editor.method.update({
+            integrationID: Integration.ID.make(providerID),
+            method: { type: "env", names: ["CATALOG_TEST_API_KEY"] },
+          }),
+        )
+        yield* providers.transform((editor) => editor.update(providerID, () => {}))
+
+        expect((yield* providers.available()).map((provider) => provider.id)).toContain(providerID)
       }),
-      () =>
-        Effect.gen(function* () {
-          const providers = yield* Provider.Service
-          const integrations = yield* Integration.Service
-          const providerID = Provider.ID.make("test")
-          yield* integrations.transform((editor) =>
-            editor.method.update({
-              integrationID: Integration.ID.make(providerID),
-              method: { type: "env", names: ["CATALOG_TEST_API_KEY"] },
-            }),
-          )
-          yield* providers.transform((editor) => editor.update(providerID, () => {}))
-
-          expect((yield* providers.available()).map((provider) => provider.id)).toContain(providerID)
-        }),
-      (previous) =>
-        Effect.sync(() => {
-          if (previous === undefined) delete process.env.CATALOG_TEST_API_KEY
-          else process.env.CATALOG_TEST_API_KEY = previous
-        }),
     ),
-  )
-
-  it.effect("stores provider package settings", () =>
-    Effect.gen(function* () {
-      const providers = yield* Provider.Service
-      const providerID = Provider.ID.make("test")
-      yield* providers.transform((editor) =>
-        editor.update(providerID, (provider) => {
-          provider.package = Provider.aisdk("custom-sdk")
-          provider.settings = { baseURL: "https://override.example.com" }
-        }),
-      )
-
-      expect(required(yield* providers.get(providerID))).toMatchObject({
-        package: Provider.aisdk("custom-sdk"),
-        settings: { baseURL: "https://override.example.com" },
-      })
-    }),
   )
 
   it.effect("uses model package settings over provider settings", () =>
@@ -553,9 +536,68 @@ describe("Provider and Model", () => {
         editor.models.update(providerID, Model.ID.make("new"), (model) => {
           model.time.released = 2000
         })
+        editor.models.update(providerID, Model.ID.make("newest-video"), (model) => {
+          model.capabilities.input = ["text", "image"]
+          model.capabilities.output = ["video"]
+          model.time.released = 3000
+        })
+        editor.models.update(providerID, Model.ID.make("newest-stt"), (model) => {
+          model.capabilities.input = ["audio"]
+          model.capabilities.output = ["text"]
+          model.time.released = 4000
+        })
       })
 
       expect((yield* models.default())?.id).toMatch("new")
+    }),
+  )
+
+  it.effect("defaults to big-pickle when only free OpenCode models are available", () =>
+    Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      yield* providers.transform((editor) => {
+        editor.update(Provider.ID.opencode, () => {})
+        ;["muse-spark-1.3-contributor-free", "new-free", "deepseek-v4.1-flash-free", "big-pickle"].forEach(
+          (id, index) =>
+            editor.models.update(Provider.ID.opencode, Model.ID.make(id), (model) => {
+              model.time.released = 4000 - index * 1000
+            }),
+        )
+      })
+
+      expect((yield* models.available()).map((model) => model.id)).toEqual([
+        Model.ID.make("big-pickle"),
+        Model.ID.make("deepseek-v4.1-flash-free"),
+        Model.ID.make("muse-spark-1.3-contributor-free"),
+        Model.ID.make("new-free"),
+      ])
+      expect((yield* models.default())?.id).toBe(Model.ID.make("big-pickle"))
+    }),
+  )
+
+  it.effect("keeps the newest default when a paid model is available", () =>
+    Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      yield* providers.transform((editor) => {
+        editor.update(Provider.ID.opencode, () => {})
+        editor.models.update(Provider.ID.opencode, Model.ID.make("big-pickle"), (model) => {
+          model.time.released = 1000
+        })
+        editor.models.update(Provider.ID.opencode, Model.ID.make("paid"), (model) => {
+          model.time.released = 2000
+          model.cost = [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(1),
+              cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+            },
+          ]
+        })
+      })
+
+      expect((yield* models.default())?.id).toBe(Model.ID.make("paid"))
     }),
   )
 
@@ -610,6 +652,56 @@ describe("Provider and Model", () => {
         providerID: enabledProvider,
         id: fallbackModel,
       })
+    }),
+  )
+
+  it.effect("defaults to the latest top-level session's model unless configured or unavailable", () =>
+    Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      const db = (yield* Database.Service).db
+      const providerID = Provider.ID.make("test")
+      yield* providers.transform((editor) => {
+        editor.update(providerID, () => {})
+        ;["old", "middle", "new"].forEach((id, index) =>
+          editor.models.update(providerID, Model.ID.make(id), (model) => {
+            model.time.released = 1000 * (index + 1)
+          }),
+        )
+      })
+      const projectID = Project.ID.make("default-model-project")
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: AbsolutePath.make("/default-model"), name: "default-model", sandboxes: [] })
+        .run()
+        .pipe(Effect.orDie)
+      const session = (id: string, time: number, model: string, parent?: string) =>
+        db
+          .insert(SessionTable)
+          .values({
+            id: Session.ID.make(id),
+            project_id: projectID,
+            parent_id: parent === undefined ? undefined : Session.ID.make(parent),
+            slug: id,
+            directory: "/default-model",
+            version: "test",
+            model: { providerID: model.split("/")[0]!, id: model.split("/")[1]! },
+            time_created: time,
+            time_updated: time,
+          })
+          .run()
+          .pipe(Effect.orDie)
+
+      yield* session("ses_root", 10, "test/middle")
+      // A subagent session is newer but never picks the default.
+      yield* session("ses_child", 20, "test/old", "ses_root")
+      expect((yield* models.default())?.id).toBe(Model.ID.make("middle"))
+
+      yield* session("ses_unavailable", 30, "removed/model")
+      expect((yield* models.default())?.id).toBe(Model.ID.make("new"))
+
+      yield* models.transform((editor) => editor.default.set(providerID, Model.ID.make("old")))
+      expect((yield* models.default())?.id).toBe(Model.ID.make("old"))
     }),
   )
 

@@ -1,19 +1,19 @@
-import { fileURLToPath } from "node:url"
-import { expect, story } from "../../storybook/playwright/story"
+import { expect, sourceURL, test } from "../../lab/playwright/test"
 
-const fixture = `/@fs/${fileURLToPath(new URL("./read-image.fixture.tsx", import.meta.url)).replaceAll("\\", "/")}`
+const fixture = sourceURL(new URL("./read-image.fixture.tsx", import.meta.url))
+
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4ioAAAAASUVORK5CYII=",
   "base64",
 )
 
-story.beforeEach(async ({ mount }) => {
+test.beforeEach(async ({ mount }) => {
   const root = await mount("current-tool-group--mixed-tools")
   await expect(root.getByRole("button", { name: "Used 4 Shell, Read, Agent", exact: true })).toBeVisible()
 })
 
 for (const grouped of [true, false]) {
-  story(
+  test(
     `lazily previews ${grouped ? "grouped" : "standalone"} image reads and releases them on collapse`,
     async ({ page }) => {
       const requests: string[] = []
@@ -41,18 +41,22 @@ for (const grouped of [true, false]) {
       await expect(trigger.locator('[data-slot="collapsible-arrow"]')).toBeVisible()
       expect(requests).toEqual([])
       await expect(image).toHaveCount(0)
+
       if (grouped) {
         const text = root.locator('[data-slot="context-tool-group-item"]').filter({ hasText: "example.ts" })
         await expect(text).toContainText("limit=20")
         await expect(text.getByRole("button")).toHaveCount(0)
       }
+
       for (const action of ["click", "Enter", "Space"]) {
         if (action === "click") await trigger.click()
+
         if (action !== "click") await trigger.press(action)
         await expect(trigger).toHaveAttribute("aria-expanded", "true")
         await expect(image).toHaveJSProperty("naturalWidth", 1)
         await expect(image).toHaveAttribute("src", /^blob:/)
         const url = await image.getAttribute("src")
+
         if (action === "click") {
           expect(requests).toHaveLength(1)
           expect(new URL(requests[0]).pathname).toBe("/api/fs/read/chart%2520%20one.PNG")
@@ -61,7 +65,9 @@ for (const grouped of [true, false]) {
           await expect(image).toHaveAttribute("src", url!)
           expect(requests).toHaveLength(1)
         }
+
         if (action === "click") await trigger.click()
+
         if (action !== "click") await trigger.press(action)
         await expect(trigger).toHaveAttribute("aria-expanded", "false")
         await expect(image).toHaveCount(0)
@@ -76,6 +82,7 @@ for (const grouped of [true, false]) {
           ),
         ).toBe(true)
       }
+
       await trigger.click()
       await expect(image).toHaveJSProperty("naturalWidth", 1)
       const url = await image.getAttribute("src")
@@ -97,7 +104,7 @@ for (const grouped of [true, false]) {
 
 for (const width of [840, 390]) {
   for (const dir of ["ltr", "rtl"]) {
-    story(`fits the server image inside the read row at ${width}px in ${dir}`, async ({ page }) => {
+    test(`fits the server image inside the read row at ${width}px in ${dir}`, async ({ page }) => {
       await page.setViewportSize({ width, height: 800 })
       await page.route("**/api/fs/read/**", (route) =>
         route.fulfill({
@@ -122,6 +129,7 @@ for (const width of [840, 390]) {
         await image.evaluate((image) => {
           const bounds = image.getBoundingClientRect()
           const row = image.closest('[data-slot="context-tool-group-item"]')!.getBoundingClientRect()
+
           return bounds.width > 0 && bounds.left >= row.left && bounds.right <= row.right && bounds.bottom <= row.bottom
         }),
       ).toBe(true)
@@ -129,7 +137,7 @@ for (const width of [840, 390]) {
   }
 }
 
-story("keeps an unavailable image read collapsible", async ({ page }) => {
+test("keeps an unavailable image read collapsible", async ({ page }) => {
   await page.route("**/api/fs/read/**", (route) => route.fulfill({ status: 404, body: "Not found" }))
   await page.evaluate(async (fixture) => {
     const { mountReadImage } = await import(fixture)
