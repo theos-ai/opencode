@@ -139,7 +139,14 @@ export const Plugin = {
                 )
               }
 
-              const model = override ?? agent.model ?? parent.model
+              // Theos: a child never inherits the parent's reasoning variant. An inherited
+              // max-effort variant spent a subagent's whole output budget on reasoning and
+              // returned nothing, so children run the parent's model at its default effort
+              // unless the agent (or an explicit override) names a variant of its own.
+              const model =
+                override ??
+                agent.model ??
+                (parent.model ? { providerID: parent.model.providerID, id: parent.model.id } : undefined)
               const child =
                 existing ??
                 (yield* sessions
